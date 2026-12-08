@@ -1,0 +1,379 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{mathtools}
+\usepackage{amsthm}
+\usepackage{newtxtext}
+\usepackage[vvarbb]{newtxmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usetikzlibrary{positioning}
+\usetikzlibrary{calc}
+\usepackage{cite}
+\usepackage[hidelinks]{hyperref}
+\renewcommand{\dbltopfraction}{0.88}
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\textfraction}{0.10}
+
+\definecolor{figBlue}{HTML}{0055B3}
+\definecolor{figAmber}{HTML}{B82514}
+\definecolor{figTeal}{HTML}{006B38}
+\definecolor{figNavy}{HTML}{003366}
+\definecolor{fillBlue}{HTML}{D9EAF9}
+\definecolor{fillAmber}{HTML}{FADBD2}
+\definecolor{fillTeal}{HTML}{D4EFE0}
+\definecolor{fillGrey}{HTML}{F2F2F2}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{definition}{Definition}
+
+\newcommand{\Rq}{\mathcal{R}_q}
+\newcommand{\Fq}{\mathbb{F}_q}
+\newcommand{\Zq}{\mathbb{Z}_q}
+\newcommand{\Sign}{\mathsf{Sign}}
+\newcommand{\Verify}{\mathsf{Verify}}
+\newcommand{\Confirm}{\mathsf{Confirm}}
+\newcommand{\Link}{\mathsf{Link}}
+\newcommand{\Open}{\mathsf{Open}}
+\newcommand{\Judge}{\mathsf{Judge}}
+\newcommand{\TA}{\mathcal{TA}}
+\newcommand{\PLATRS}{\textsf{PLATRS}}
+\newcommand{\RBPLATRS}{\textsf{RB-PLATRS}}
+
+\begin{document}
+
+\title{Ring-Bound Accountable Lattice Ring Signatures via Unbound-Verification Cryptanalysis and Bilinear Accumulator Repair}
+
+\author{Hao~Xu,~\IEEEmembership{Member,~IEEE}%
+\thanks{\textbf{Preliminary Working Draft (December 2026, not yet peer-reviewed).} H.~Xu is with the College of Electronic and Information Engineering, Tongji University, Shanghai, China (electronic mail \texttt{hxu@tongji.edu.cn}). \textbf{Disclaimer and Rights Statement.} This preliminary manuscript reports independent non-commercial academic research provided strictly ``AS IS'' without warranty of any kind. All external schemes analyzed in this preliminary manuscript remain the exclusive intellectual property and credit of their respective original authors. Companion preliminary verification artifacts are archived at \url{https://github.com/Tongji708A/verified-rb-platrs}.}}
+
+\maketitle
+
+\begin{abstract}
+Permissioned consortium blockchains need post-quantum ring signatures that preserve cross-event anonymity while detecting duplicate authorizations publicly. A recent module-lattice construction named \PLATRS{} separates public verification from secret-index confirmation while introducing free ciphertext witness blocks. This paper analyzes decoupled index-free lattice accountable ring signatures and constructs a ring-bound protocol named \RBPLATRS{}. First, omitting ring-key accumulation from public verification lets any unauthenticated outsider forge ledger-accepted endorsements with unit probability. Under any subsequent dispute, authority adjudication acquits every enrolled ring member on those outsider endorsements. Second, uncoupled ciphertext quotient blocks in the reference C11 code allow unit-probability innocent-member framing in linkability games. Centered remainder checks in the selection module likewise accept all non-binary selector vectors unconditionally. Third, uniform response norm bounds permit noise-inflation double-signing that evades authority attribution with unit probability. Dividing extracted responses by sparse challenge units over cyclotomic rings further inflates witness norms above four thousandfold. To close all five vulnerabilities, \RBPLATRS{} pairs a two-dimensional bilinear ring accumulator with untruncated selector commitment hashing. Inline linear ciphertext coupling, per-block Euclidean-and-infinity norm gates and division-free extraction then restore end-to-end accountability. Native C11 benchmarks and twenty-eight Lean~4 theorems confirm complete attack resistance and fast index-free verification across one thousand members.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Accountable ring signatures, lattice-based cryptography, module short integer solution, permissioned blockchains.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+  scale=0.96, every node/.style={transform shape},
+  font=\footnotesize,
+  box/.style={draw=figNavy, rounded corners=3pt, thick, align=center, minimum height=0.88cm, inner sep=4.5pt},
+  arr/.style={-{Stealth[length=2.3mm]}, thick}
+]
+\node[font=\footnotesize\bfseries, text=figAmber] at (-4.4, 2.38) {(a) Decoupled Verification and Framing Surfaces in Baseline PLATRS};
+
+\node[box, fill=fillAmber, minimum width=3.45cm] (outkey) at (-6.25, 1.2) {Unbound Key Commitment\\No Public Link to Ring Keys};
+\node[box, fill=fillAmber, minimum width=3.25cm] (freec2) at (-2.3, 1.2) {Free Quotient Blocks in $c_2$\\Uncoupled from Tag Secret};
+
+\node[box, fill=fillAmber, minimum width=3.45cm] (pubver) at (-6.25, -0.48) {Public Index-Free Tier\\Outsider Endorsement Passes\\Tautological Remainder Check};
+\node[box, fill=fillAmber, minimum width=3.35cm] (taopen) at (-2.3, -0.48) {Dispute Opening and Judge\\Victim Framed or Noise Evaded\\$\Rq$ Division Blows Up Norms};
+
+\draw[arr, figAmber] (outkey.south) -- node[left, font=\scriptsize] {Unchecked $\hat{\mathbf{u}}$} (pubver.north);
+\draw[arr, figAmber] (freec2.south) -- node[right, font=\scriptsize] {Substituted $\mathbf{P}_{2,v}$} (taopen.north);
+\draw[arr, figNavy] (outkey.south east) -- (taopen.north west);
+
+\node[font=\footnotesize\bfseries, text=figBlue] at (4.4, 2.38) {(b) Ring-Bound Accumulator and Inline Coupling in Proposed RB-PLATRS};
+
+\node[box, fill=fillBlue, minimum width=3.5cm] (acc2d) at (2.45, 1.2) {2D Bilinear Ring Accumulator\\Untruncated $\hat{A}_{\mathsf{bin}}$ Hash Check};
+\node[box, fill=fillTeal, minimum width=3.45cm] (inlinec2) at (6.3, 1.2) {Inline Ciphertext Coupling\\Per-Block $\ell_2$ and $\ell_\infty$ Gates};
+
+\node[box, fill=fillBlue, minimum width=7.35cm] (rbver) at (4.38, -0.48) {Unified Public Index-Free Verification and Division-Free Extraction\\Locks Ring Membership, Tag Secret and Authority Attribution Together};
+
+\draw[arr, figBlue] (acc2d.east) -- (inlinec2.west);
+\draw[arr, figBlue] (acc2d.south) -- node[left, font=\scriptsize] {Degree-$2$ Bridge} (rbver.north west);
+\draw[arr, figTeal] (inlinec2.south) -- node[right, font=\scriptsize] {Bounded Residual} (rbver.north east);
+\end{tikzpicture}
+\caption{Architectural contrast between (a) the decoupled baseline \PLATRS{} design, where unbound commitments and free quotient blocks expose five attack surfaces, and (b) the proposed \RBPLATRS{} protocol, where a bilinear accumulator and inline ciphertext coupling lock verification to enrolled ring keys.}
+\label{fig:arch_contrast}
+\end{figure*}
+
+Consortium blockchains in clinical research, interbank settlement and supply networks need post-quantum signatures that preserve member anonymity~\cite{rivest2001leak,bender2006ring,bootle2015accountable}. Classical linkable and traceable ring signatures~\cite{liu2004linkable,fujisaki2007traceable,groth2015oneoutofmany} rely on discrete-logarithm or pairing assumptions broken by quantum computers. Module-lattice ring and group signatures over cyclotomic rings~\cite{lyubashevsky2012aborts,libert2016lattice,esgin2019oneoutofmany,esgin2019matrict,yuen2021dualring,lyubashevsky2021smile} provide post-quantum hardness alongside sublinear signature growth.
+
+In permissioned ledgers, public tracing deanonymizes signers upon every collision whereas pure linking cannot identify modified clients. Zhang \emph{et~al.}~\cite{zhang2026platrs} recently proposed \PLATRS{} together with an open-source C11 reference library~\cite{zhang2026platrs_code}. \PLATRS{} derives per-event tag noise from the signer's tracing secret and encrypts the opening key to an authority~\cite{lindner2011better}. To avoid $O(N)$ public-key operations during verification, \PLATRS{} proves linear relations over a hiding key commitment $\hat{\mathbf{u}}$. A separate digit-selection proof certifies a hidden index while public verification omits ring-key accumulation entirely.
+
+Whether index-free verification can omit ring-key accumulation while preserving unforgeability, linkability soundness and traceability remains open. Decoupling the key commitment from the ring while dividing witnesses over cyclotomic rings collapses protocol security and M-SIS reductions. Accordingly, the three contributions of this preliminary work are summarized below.
+\begin{itemize}
+\item First, a theoretical cryptanalysis refutes public verification security, authority traceability and simulation extractability in \PLATRS{}~\cite{zhang2026platrs}. Omitting ring-key binding from Algorithm~2 allows unauthenticated outsiders to pass public verification with probability $1$. Under dispute opening, $\Judge$ acquits every enrolled ring member on those forged endorsements. Furthermore, one global response norm bound lets corrupt members inflate decryption residuals past $\beta_{\mathsf{trace}}$ with probability $1$. In addition, $(1+X)^{-1} \in \Rq$ has $\ell_\infty$ norm $4{,}190{,}208$, refuting Proposition~4 by a factor above $4{,}190$.
+\item Second, a code-level audit of the C11 implementation~\cite{zhang2026platrs_code} exposes three independent software vulnerabilities. Free quotient and remainder witness blocks in row five let a corrupt signer encrypt any victim's public key. That substitution preserves tag linkage and breaks $\Link_{\mathsf{hon}}$ soundness with probability $1$. Centered remainder checking in \texttt{sel\_open} accepts $100\%$ of non-binary selectors while \texttt{platrs2\_verify} returns \texttt{PLATRS2\_ENOBIND} unconditionally. Legacy rounding constants in \texttt{params.c} also inflate M-SIS response bounds past $8.19 \times 10^5$.
+\item Third, a ring-bound accountable lattice ring signature protocol (\RBPLATRS{}) is built over the same Set-III cyclotomic module $\Rq$. Twenty-eight zero-\texttt{sorry} Lean~4.31.0 theorems~\cite{moura2021lean4,mathlib2020,xu2026verified_rb_platrs} mechanize both the falsification counterexamples and the repaired algebraic reductions. \RBPLATRS{} combines a padded two-dimensional bilinear ring accumulator with untruncated selector commitment hashing and inline ciphertext coupling. Per-block Gaussian $\ell_2$ and $\ell_\infty$ norm gates pair with division-free relaxed M-SIS extraction to prevent traceability evasion. Native C11 benchmarks confirm zero adversarial wins across two thousand trials, single-digit-millisecond verification and compact signatures at $N = 1024$.
+\end{itemize}
+
+Section~\ref{sec:model} defines the cyclotomic module ring, accountability syntax and baseline \PLATRS{} equations. Section~\ref{sec:cryptanalysis} proves the five protocol and implementation falsifications. Section~\ref{sec:construction} specifies \RBPLATRS{} and establishes its division-free M-SIS security reductions. Section~\ref{sec:experiments} reports native C11 exploit trials, Lean~4 verification metrics and latency scaling, while Section~\ref{sec:conclusion} concludes the paper.
+
+\section{Cyclotomic Setting and Baseline Construction}
+\label{sec:model}
+
+Let $d$ be a power of two and let $q \equiv 1 \pmod{2d}$ be a prime modulus. Together they define the negacyclic polynomial ring $\Rq = \Zq[X]/(X^d + 1)$. Since $2d$ divides $q - 1$, $X^d + 1$ splits into $d$ distinct linear factors over $\Fq$. The Chinese Remainder Theorem induces $\Rq \cong \Fq^d$ through the negacyclic Number-Theoretic Transform (NTT). Each polynomial $a = \sum_{t=0}^{d-1} a_t X^t \in \Rq$ uses centered coefficients in $(-q/2, q/2]$ with $\|a\|_\infty = \max_t |a_t|$. Set $S_\eta = \{a \in \Rq : \|a\|_\infty \le \eta\}$ and fix Set-III parameters $(d, q, k, \ell, \eta, \omega) = (256, 8{,}380{,}417, 5, 6, 3, 20)$~\cite{zhang2026platrs}.
+
+\subsection{Consortium Entities and Two-Tier Ledger Rules}
+\label{subsec:syntax}
+
+Each enrolled consortium member holds $\mathsf{pk}_i = (\mathbf{P}_{1,i}, \mathbf{P}_{2,i}) \in \Rq^k \times \Rq^k$ generated from $\mathbf{A}, \mathbf{B} \in \Rq^{k \times \ell}$. Specifically, $\mathbf{P}_{1,i} = \mathbf{A}\mathbf{s}_{1,i} + \mathbf{e}_{1,i}$ and $\mathbf{P}_{2,i} = \mathbf{B}\mathbf{s}_{2,i} + \mathbf{e}_{2,i}$ use secrets in $S_\eta^\ell$ and errors in $\chi_\eta^k$. Tracing authority $\TA$ holds secret $\mathbf{S}_{\TA}$ with public matrix $\mathbf{P}_{\TA} = \mathbf{B}\mathbf{S}_{\TA} + \mathbf{E}_{\TA} \in \Rq^{k \times \ell}$.
+
+To endorse message $M$ for identifier $\mathsf{event}$ under ring $R = (\mathsf{pk}_0, \dots, \mathsf{pk}_{N-1})$, member $\pi$ computes $\sigma \leftarrow \Sign(\mathsf{pp}, \mathsf{sk}_\pi, M, \mathsf{event}, R)$. Under Section~III-B of~\cite{zhang2026platrs}, the ledger admits $\sigma$ exactly when public index-free $\Verify(\mathsf{pp}, M, \mathsf{event}, R, \sigma) = 1$ holds. The first accepted submission stores tag $\boldsymbol{\tau}_{\mathsf{link}}$ and marks the record \textsc{endorsed}. A second submission carrying an identical tag ($\Link = 1$) is rejected immediately in $O(1)$ time. A second accepted submission carrying a distinct tag transitions the record to \textsc{conflict}. In that conflict state, $\TA$ runs $\Open$ while the contract runs $\Judge$ to convict the responsible member in $R$.
+
+\subsection{Baseline Two-Layer Equations}
+\label{subsec:platrs_review}
+
+Given $\mathbf{A}_{\mathsf{event}} = H_1(\mathsf{event}) \in \Rq^{k \times \ell}$ and keyed noise $\mathbf{e}_{\mathsf{tag}} = \mathsf{Expand}(H_2(\mathbf{s}_{2,\pi} \| \mathsf{event})) \in S_\eta^k$, \PLATRS{}~\cite{zhang2026platrs} forms the tag and Lindner--Peikert ciphertext~\cite{lindner2011better} below.
+\begin{equation}
+\label{eq:platrs_tag_ciph}
+\begin{aligned}
+\boldsymbol{\tau}_{\mathsf{link}} &= \mathbf{A}_{\mathsf{event}}\mathbf{s}_{2,\pi} + \mathbf{e}_{\mathsf{tag}}, \\
+\mathbf{c}_1 &= \mathbf{B}^\top \mathbf{r} + \mathbf{e}_3, \quad
+\mathbf{c}_2 = \mathbf{P}_{\TA}^\top \mathbf{r} + \mathbf{e}_4 + \mathsf{encode}(\mathbf{P}_{2,\pi}).
+\end{aligned}
+\end{equation}
+Here $\mathsf{encode} : \Rq^k \to \Rq^\ell$ zero-pads the final $\ell - k$ coordinates. Algorithm~1 of~\cite{zhang2026platrs} commits to the key pair via $\hat{\mathbf{u}} = (\mathbf{P}_{1,\pi}, \mathbf{P}_{2,\pi}) + \mathbf{H}\boldsymbol{\varrho}$ using short randomness $\boldsymbol{\varrho}$. The algebraic proof then checks $\tilde{\mathbf{M}}\mathbf{z} - c\tilde{\mathbf{u}} = \tilde{\mathbf{T}}$ over $\tilde{\mathbf{u}} = (\hat{\mathbf{u}}, \boldsymbol{\tau}_{\mathsf{link}}, \mathbf{c}_1, \mathbf{c}_2)$. Meanwhile, a separate masked-bit proof encodes $\pi$ into $\kappa = \lceil \log_{b_{\mathsf{sel}}} N \rceil$ binary digits $b_{j,r} \in \{0,1\}$ with $f_{j,r} = a_{j,r} + c b_{j,r}$. Opening $\boldsymbol{\varrho}$ is withheld from $\sigma$, leaving $\hat{\mathbf{u}}$ algebraically disconnected from $R$ during public verification.
+
+\section{Cryptanalysis of Baseline Specification and Code}
+\label{sec:cryptanalysis}
+
+\begin{table}[!t]
+\centering
+\caption{Overview of Protocol and Implementation Vulnerabilities Identified in \PLATRS{}~\cite{zhang2026platrs,zhang2026platrs_code}}
+\label{tab:vuln_overview}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+ID & Target Component & Broken Claim & Win \\
+\midrule
+\textsf{ATK-1} & Alg.~2 \& \texttt{platrs2\_verify} & Ring membership / \textsc{endorse} & $1.000$ \\
+\textsf{ATK-2} & Eq.~(11) \& \texttt{sel\_open} & Lemma~2 binarity soundness & $1.000$ \\
+\textsf{ATK-3} & \texttt{lin2.c} free \texttt{L2\_T/ET} & Def.~4(2) \& Thm.~3 $\Link_{\mathsf{hon}}$ & $1.000$ \\
+\textsf{ATK-4} & Alg.~2 global $\|\mathbf{z}\|_\infty \le B$ & Thm.~4 \& Prop.~5 tracing & $1.000$ \\
+\textsf{ATK-5} & Prop.~4 $(c^* - c')^{-1}$ in $\Rq$ & M-SIS norm $\|\mathbf{w}\|_\infty \le 2B$ & $1.000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:vuln_overview} and Fig.~\ref{fig:arch_contrast}(a) summarize five deterministic breaks across the mathematical protocol, security reductions and C11 library of \PLATRS{}. Every break operates strictly within the paper's Set-III parameter regime and consortium threat model.
+
+\subsection{Outsider Forgery and Selection Tautology}
+\label{subsec:atk1_atk2}
+
+Algorithm~2 of~\cite{zhang2026platrs} omits ring membership from $\mathcal{R}$ and defers testing to $\Confirm$ and $\Judge$. Because $\Confirm$ needs secret $\boldsymbol{\varrho} \notin \sigma$ and $\Judge$ runs only on conflicts, public endorsement collapses immediately.
+
+\begin{theorem}[Unauthenticated Outsider Endorsement Forgery]
+\label{thm:outsider_forgery}
+Let $R = \{\mathsf{pk}_0, \dots, \mathsf{pk}_{N-1}\}$ be any ring of honest consortium members under Set-III parameters. An outsider $\mathcal{A}^*$ holding zero keys in $R$ samples $(\mathsf{pk}_{\mathrm{out}}, \mathsf{sk}_{\mathrm{out}}) \leftarrow \mathsf{KeyGen}(\mathsf{pp})$ and runs Algorithm~1 of~\cite{zhang2026platrs} on $\hat{\mathbf{u}} = (\mathbf{P}_{1,\mathrm{out}}, \mathbf{P}_{2,\mathrm{out}}) + \mathbf{H}\boldsymbol{\varrho}$. Then Algorithm~2 outputs $\Verify(\mathsf{pp}, M, \mathsf{event}, R, \sigma_{\mathrm{out}}) = 1$ with probability $1$, while $\Judge$ returns $\mathsf{acquit}$ with probability at least $1 - N((2\beta_{\mathsf{trace}}+1)/q)^{kd}$.
+\end{theorem}
+
+\begin{proof}
+Algorithm~2 verifies the selection layer and checks $\tilde{\mathbf{M}}\mathbf{z} - c\tilde{\mathbf{u}} = \tilde{\mathbf{T}}$ with $\|\mathbf{z}\|_\infty \le B$. Because $(\mathsf{pk}_{\mathrm{out}}, \mathsf{sk}_{\mathrm{out}})$ satisfies both key equations over $(\mathbf{A}, \mathbf{B})$, every absorbed block row holds while $R$ enters only inside hash input $\mathsf{inst}$. Upon any opening, $\TA$ decrypts $\tilde{\mathbf{P}}_2 = \mathbf{P}_{2,\mathrm{out}} + \mathbf{e}_{\mathsf{dec}}$ with $\|\mathbf{e}_{\mathsf{dec}}\|_\infty \le \beta_{\mathsf{trace}}$. Since $\mathbf{P}_{2,\mathrm{out}}$ is independent of $R$, $\|\tilde{\mathbf{P}}_2 - \mathbf{P}_{2,i}\|_\infty > \beta_{\mathsf{trace}}$ holds across all $i \in \{0, \dots, N-1\}$ except with probability below $2^{-16{,}000}$, forcing $\Judge$ to output $\mathsf{acquit}$.
+\end{proof}
+
+In the C11 repository~\cite{zhang2026platrs_code}, \texttt{include/platrs2.h} states that the ring binder remains unbuilt. Public entry \texttt{platrs2\_verify} ignores \texttt{pp}, \texttt{ring} and \texttt{N} and returns \texttt{PLATRS2\_ENOBIND} (\texttt{-4}) unconditionally. All published $3.919$~ms verification timings instead call \texttt{platrs2\_verify\_at} with the secret signer index $\pi$ supplied explicitly.
+
+The selection layer also loses soundness in both Algorithm~2 and \texttt{src/sel.c} (\textsf{ATK-2}). Algorithm~1 sends $B_{\mathsf{bin,hi}}$ without transmitting or hashing $A_{\mathsf{bin}}$ into $H_3$. In \texttt{src/platrs2.c} (line~399), \texttt{sel\_open} decomposes $\hat{A} = G(z_b, f, g) - 2^{K_B} x B_{\mathsf{bin,hi}}$ modulo $2^{K_A}$ and checks $|\mathrm{lo}| \le 2^{K_A - 1}$. Centered reduction modulo $2^{K_A}$ yields remainders inside $[-2^{K_A - 1}, 2^{K_A - 1}]$ for every integer, turning that test into a tautology that accepts all non-binary digits $b_{j,r} \notin \{0,1\}$. Line~11 of Algorithm~2 further asks the verifier to isolate a unique degree-$\kappa$ coefficient from $\prod_j f_{j,i_j} \in \Rq$. At a single ring point $c \in \Rq$, however, $f_{j,r}$ admits both $(b=0, a=f_{j,r})$ and $(b=1, a=f_{j,r}-c)$, making the degree-$\kappa$ coefficient undefined publicly.
+
+\subsection{Framing and Extraction Failures}
+\label{subsec:atk3_atk4_atk5}
+
+Row five of \texttt{src/lin2.c} replaces $\mathsf{encode}(\mathbf{B}\mathbf{s}_2 + \mathbf{e}_2)$ with $p\mathbf{t} + \mathbf{e}_t$ over free blocks \texttt{L2\_T} and \texttt{L2\_ET}. Neither block appears in rows one through four, leaving the encrypted key uncoupled from $\mathbf{s}_2$.
+
+\begin{proposition}[Innocent-Member Framing in $\Link_{\mathsf{hon}}$]
+\label{prop:victim_framing}
+At Set-III ($q = 8{,}380{,}417$, $p = 16{,}383$), any victim key $\mathbf{P}_{2,v} \in \Rq^k$ ($v \ne \pi$) splits via \texttt{encode\_split} into $\mathsf{encode}(\mathbf{P}_{2,v}) = p\mathbf{t} + \mathbf{e}_t$ with $\|\mathbf{t}\|_\infty \le 512$ and $\|\mathbf{e}_t\|_\infty \le 8{,}191$. Signing twice under $\mathsf{sk}_\pi$ on one $\mathsf{event}$ with $\mathbf{P}_{2,\pi}$ and $\mathbf{P}_{2,v}$ yields $(\sigma_1, \sigma_2)$ accepted by \texttt{platrs2\_verify\_at} with $\Link(\sigma_1, \sigma_2) = 1$, while $\Open$ returns $\mathbf{P}_{2,\pi} \ne \mathbf{P}_{2,v}$ and wins Definition~4(2) with probability $1$.
+\end{proposition}
+
+Even with coupled ciphertexts, Theorem~4 (Traceability) fails under noise-inflation double-signing (\textsf{ATK-4}). Algorithm~2 checks one uniform bound $\|\mathbf{z}\|_\infty \le B$ across every witness block. Specifically, Ref.~\cite{zhang2026platrs} sets $B = 500$ with $\beta_{\mathsf{trace}} = 1{,}296$ whereas \texttt{params.c} sets $B = 819{,}100$ with $\beta_{\mathsf{trace}} = 1{,}051$. Setting $\mathbf{y} = \mathbf{0}$, picking fresh $\mathbf{e}'_{\mathsf{tag}} \in S_\eta^k$ ($\Link = 0$) and drawing $\mathbf{r} \in S_{25}^k, \mathbf{e}_3, \mathbf{e}_4 \in S_{25}^\ell$ keeps $\|c\mathbf{r}\|_\infty, \|c\mathbf{e}_3\|_\infty, \|c\mathbf{e}_4\|_\infty \le 500 = B$. Both $\Verify$ and $\Confirm$ accept, yet residual $\mathbf{e}_{\mathsf{dec}} = \mathbf{E}_{\TA}^\top \mathbf{r} + \mathbf{e}_4 - \mathbf{S}_{\TA}^\top \mathbf{e}_3$ has per-coordinate standard deviation $1{,}402 > 1{,}296$ across $1{,}280$ coordinates, forcing $\Judge = \mathsf{acquit}$ with unit empirical probability.
+
+Finally, Proposition~4 and Section~VI-A of~\cite{zhang2026platrs} fail over $\Rq$ and break Theorems~3 through~5.
+
+\begin{theorem}[Refutation of Proposition~4 Over $\Rq$]
+\label{thm:prop4_false}
+In $\Rq = \Zq[X]/(X^{256}+1)$ at Set-III ($q = 8{,}380{,}417$, $B = 500$), set $\Delta c = 1 + X \in \Rq$ with responses $z = 1$ and $z' = 0$. Then $\|z\|_\infty \le B$, $\|z'\|_\infty \le B$, $\|z - z'\|_\infty = 1 \le 2B = 1{,}000$ and $\Delta c \in \Rq^\times$ is invertible, yet $w = (z - z')/\Delta c \in \Rq$ equals
+\begin{equation}
+\label{eq:inv_1px}
+w(X) = \frac{q + 1}{2} \sum_{m=0}^{255} (-1)^m X^m \bmod q,
+\end{equation}
+satisfying $\|w\|_\infty = (q - 1)/2 = 4{,}190{,}208 > 2B = 1{,}000$ and refuting Proposition~4 of~\cite{zhang2026platrs}.
+\end{theorem}
+
+\begin{proof}
+Over $\mathbb{Z}[X]/(X^{256}+1)$, $(1 + X)\sum_{m=0}^{255}(-1)^m X^m = 1 - X^{256} \equiv 2$. Scaling by $(q+1)/2 \equiv 2^{-1} \pmod q$ yields $(1 + X)w(X) \equiv 1 \pmod{(q, X^{256}+1)}$. Centered modulo $q$, even-indexed coefficients equal $-(q-1)/2 = -4{,}190{,}208$ while odd-indexed coefficients equal $+(q-1)/2 = 4{,}190{,}208$, giving $\|w\|_\infty = 4{,}190{,}208 > 1{,}000$.
+\end{proof}
+
+\section{The Ring-Bound RB-PLATRS Protocol}
+\label{sec:construction}
+
+This section builds \RBPLATRS{} over the same Set-III ring $\Rq = \Zq[X]/(X^d+1)$ ($d=256, q=8{,}380{,}417, k=5, \ell=6, \eta=3, \omega=20$) without trusted trapdoors. As depicted in Fig.~\ref{fig:arch_contrast}(b), \RBPLATRS{} binds public verification to $R$ through a quadratic two-dimensional bilinear ring accumulator and hashes untruncated selector commitments inside $H_3$. Inline linear ciphertext coupling and per-block Gaussian $\ell_2$ and $\ell_\infty$ norm gates close framing and noise-inflation channels.
+
+\subsection{Protocol Construction}
+\label{subsec:rb_spec}
+
+Setup samples $\mathbf{A}, \mathbf{B} \xleftarrow{\$} \Rq^{k \times \ell}$ alongside commitment matrix $\mathbf{H} \xleftarrow{\$} \Rq^{2k \times m_H}$ partitioned into top and bottom $k$-row blocks $\mathbf{H}_1$ and $\mathbf{H}_2$. Setting $m_H = 2k + \ell = 16$ gives every $2k$-row commitment full rank-$\ell$ M-LWE security. Authority $\TA$ samples ternary secrets $\mathbf{S}_{\TA} \xleftarrow{\$} S_1^{\ell \times \ell}$ and $\mathbf{E}_{\TA} \xleftarrow{\$} S_1^{k \times \ell}$ and publishes $\mathbf{P}_{\TA} = \mathbf{B}\mathbf{S}_{\TA} + \mathbf{E}_{\TA}$. Member public keys follow Section~\ref{subsec:syntax} with concatenated vector $\mathbf{p}_i = (\mathbf{P}_{1,i}, \mathbf{P}_{2,i}) \in \Rq^{2k}$.
+
+For any ring $R$ of size $N \ge 2$, choose grid dimensions $B_0 = \lceil \sqrt{N} \rceil$ and $B_1 = \lceil N / B_0 \rceil$ so $\kappa = 2$ and $B_0 B_1 \ge N$. Pad cells $r_0 B_1 + r_1 \in [N, B_0 B_1)$ with enrolled key $\tilde{\mathbf{p}}_{(r_0, r_1)} = \mathbf{p}_0 \in R$. Let $\mathbf{G} \in \Rq^{k \times (m_G + 2(B_0 + B_1))}$ with $m_G = k + \ell = 11$ be the SHAKE256-derived selector matrix. Signer $\pi = \pi_0 B_1 + \pi_1 \in \{0, \dots, N-1\}$ signs $(M, \mathsf{event}, R)$ in four steps.
+\begin{enumerate}
+\item \emph{Tag, Ternary Ciphertext and Key Commitment.} Form $\boldsymbol{\tau}_{\mathsf{link}} = \mathbf{A}_{\mathsf{event}}\mathbf{s}_{2,\pi} + \mathbf{e}_{\mathsf{tag}}$ via~\eqref{eq:platrs_tag_ciph}. Sample centered binomial ternary $\mathbf{r} \leftarrow \chi_1^k$ and $\mathbf{e}_3, \mathbf{e}_4 \leftarrow \chi_1^\ell$ to compute $(\mathbf{c}_1, \mathbf{c}_2)$ via~\eqref{eq:platrs_tag_ciph}. Sample $\boldsymbol{\varrho} \leftarrow S_\eta^\ell \times \chi_\eta^{2k}$ and commit $\hat{\mathbf{u}} = \mathbf{p}_\pi + \mathbf{H}\boldsymbol{\varrho} \in \Rq^{2k}$.
+\item \emph{Untruncated 2D Selector and Bilinear Accumulator.} Define binary one-hot vectors $b_{0,r_0} = \delta_{r_0, \pi_0}$ and $b_{1,r_1} = \delta_{r_1, \pi_1}$. Draw zero-sum hyperplane Gaussian masks $\{a_{j,r}\}_{r=0}^{B_j-1}$ ($\sum_r a_{j,r} = 0$) by projecting $B_j$ independent discrete Gaussians of standard deviation $\sigma_{\mathsf{sel}} = 76$. Set $d_{j,r} = -a_{j,r}^2$ alongside $c_{\mathsf{bin},j,r} = a_{j,r}(1 - 2b_{j,r})$. Sample $\mathbf{r}_b \leftarrow S_\eta^\ell \times \chi_\eta^k$ and $\mathbf{r}_a \xleftarrow{\$} S_\gamma^{m_G}$ ($\gamma = 2^{21}-1$). Form untruncated mask commitment $\mathbf{A}_{\mathsf{bin}} = \mathbf{G}(\mathbf{r}_a, \mathbf{a}, \mathbf{d})$. Form untruncated bit commitment $\mathbf{B}_{\mathsf{bin}} = \mathbf{G}(\mathbf{r}_b, \mathbf{b}, \mathbf{c}_{\mathsf{bin}})$. Next evaluate the two bilinear ring sums below.
+\begin{equation}
+\label{eq:bilinear_u0_u1}
+\begin{aligned}
+\mathbf{U}_0 &= \sum_{r_0=0}^{B_0-1} a_{0,r_0} \sum_{r_1=0}^{B_1-1} a_{1,r_1} \tilde{\mathbf{p}}_{(r_0,r_1)} \\
+\mathbf{U}_1 &= \sum_{r_0,r_1} \bigl(a_{0,r_0} b_{1,r_1} + b_{0,r_0} a_{1,r_1}\bigr) \tilde{\mathbf{p}}_{(r_0,r_1)}
+\end{aligned}
+\end{equation}
+Finally draw $\boldsymbol{\xi}_0 \xleftarrow{\$} S_\gamma^{m_H}$ and $\boldsymbol{\xi}_1 \leftarrow S_\eta^\ell \times \chi_\eta^{2k}$ to set $\mathbf{E}_0 = \mathbf{U}_0 + \mathbf{H}\boldsymbol{\xi}_0$ alongside $\mathbf{E}_1 = \mathbf{U}_1 + \mathbf{H}\boldsymbol{\xi}_1$.
+\item \emph{Inline Absorbed Commitments and Unit Challenge.} Sample uniform masks $\mathbf{y}_{\mathsf{key}} \in S_\gamma$ for $(\mathbf{s}_1, \mathbf{e}_1, \mathbf{s}_2, \mathbf{e}_2, \mathbf{e}_{\mathsf{tag}}, \boldsymbol{\varrho})$ and discrete Gaussian masks $\mathbf{y}_r, \mathbf{y}_{e_3}, \mathbf{y}_{e_4}$ of standard deviation $\sigma_{\mathsf{enc}} = 1{,}020$. Form $\mathbf{T}_{\hat{u},1} = \mathbf{A}\mathbf{y}_{s_1} + \mathbf{y}_{e_1} + \mathbf{H}_1\mathbf{y}_\varrho$, $\mathbf{T}_{\hat{u},2} = \mathbf{B}\mathbf{y}_{s_2} + \mathbf{y}_{e_2} + \mathbf{H}_2\mathbf{y}_\varrho$ and $\mathbf{T}_{\mathsf{tag}} = \mathbf{A}_{\mathsf{event}}\mathbf{y}_{s_2} + \mathbf{y}_{e_{\mathsf{tag}}}$. Form $\mathbf{T}_{c_1} = \mathbf{B}^\top \mathbf{y}_r + \mathbf{y}_{e_3}$ and inline $\mathbf{T}_{c_2} = \mathbf{P}_{\TA}^\top \mathbf{y}_r + \mathbf{y}_{e_4} + \mathsf{encode}(\mathbf{B}\mathbf{y}_{s_2} + \mathbf{y}_{e_2})$. Squeeze weight-$\omega$ ternary unit $c \in \Rq^\times$ from $H_3$, verifying $\widehat{c}_t \ne 0$ across all $d$ NTT slots.
+\item \emph{Per-Block Rejection Gates and Compact Output.} Compute $\mathbf{z}_\star = \mathbf{y}_\star + c\mathbf{w}_\star$, $\mathbf{z}_{\mathsf{acc}} = \boldsymbol{\xi}_0 + c\boldsymbol{\xi}_1 + c^2\boldsymbol{\varrho}$, $\mathbf{z}_b = \mathbf{r}_a + c\mathbf{r}_b$ and $f_{j,r} = a_{j,r} + c b_{j,r}$. Restart unless $\|\mathbf{z}_{\mathsf{key}}\|_\infty \le \gamma - \omega\eta$, $\|c\boldsymbol{\xi}_1 + c^2\boldsymbol{\varrho}\|_\infty \le 280$, $\|\mathbf{z}_{\mathsf{acc}}\|_\infty \le \gamma - 280$ and $\|\mathbf{z}_b\|_\infty \le \gamma - \omega\eta$. Also enforce $\|f_{j,r}\|_\infty \le 480$ and $\|f_{j,r}\|_2 \le 1{,}440$ across all $r \in [0, B_j)$ alongside $\|\mathbf{z}_{\mathsf{enc}}\|_\infty \le 6{,}120$, $\|\mathbf{z}_r\|_2^2 + \|\mathbf{z}_{e_3}\|_2^2 \le 64{,}000^2$ and joint Gaussian rejection ($M = 2.85$)~\cite{lyubashevsky2012aborts}. Output $\sigma = (\boldsymbol{\tau}_{\mathsf{link}}, \mathbf{c}_1, \mathbf{c}_2, \hat{\mathbf{u}}, \mathbf{E}_1, \mathbf{B}_{\mathsf{bin}}, c, \mathbf{z}, \mathbf{z}_{\mathsf{acc}}, \mathbf{z}_b, \{f_{j,r}\}_{r \ge 1})$.
+\end{enumerate}
+
+Public index-free $\Verify(\mathsf{pp}, M, \mathsf{event}, R, \sigma)$ checks $c \in \Rq^\times$ of weight $\omega$ alongside all per-block $\ell_\infty$ and $\ell_2$ gates, including $\|f_{j,r}\|_\infty \le 480$ and $\|f_{j,r}\|_2 \le 1{,}440$ on reconstructed $f_{j,0} = c - \sum_{r \ge 1} f_{j,r}$. That Euclidean cap guarantees $\|g_{j,r}\|_\infty = \|f_{j,r}(c - f_{j,r})\|_\infty \le 1{,}440 \times 1{,}445 = 2{,}080{,}800 < q/4$, preventing modular wraparound in $\hat{\mathbf{A}}_{\mathsf{bin}} = \mathbf{G}(\mathbf{z}_b, \mathbf{f}, \mathbf{g}) - c\mathbf{B}_{\mathsf{bin}}$. The verifier also reconstructs $\hat{\mathbf{T}}$ and the ring-accumulator commitment below.
+\begin{equation}
+\label{eq:rb_acc_ver}
+\hat{\mathbf{E}}_0 = \sum_{r_0=0}^{B_0-1} f_{0,r_0} \sum_{r_1=0}^{B_1-1} f_{1,r_1} \tilde{\mathbf{p}}_{(r_0,r_1)} + \mathbf{H}\mathbf{z}_{\mathsf{acc}} - c\mathbf{E}_1 - c^2\hat{\mathbf{u}}.
+\end{equation}
+$\Verify$ accepts if and only if $H_3$ evaluated on $(\hat{\mathbf{E}}_0, \hat{\mathbf{A}}_{\mathsf{bin}}, \hat{\mathbf{T}})$ reproduces $c$. During disputes, $\Judge$ verifies $\Verify(\sigma) = 1$, decrypts $\tilde{\mathbf{P}}_2 = \mathsf{decode}(\mathbf{c}_2 - \mathbf{S}_{\TA}^\top \mathbf{c}_1)$ and convicts the unique $i \in \{0, \dots, N-1\}$ within $\|\tilde{\mathbf{P}}_2 - \mathbf{P}_{2,i}\|_\infty \le \beta_{\mathsf{trace}}^{\mathsf{RB}} = 350{,}000$.
+
+\subsection{Division-Free Reductions}
+\label{subsec:rb_proofs}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig_latency_scaling.pdf}
+\caption{Single-core native C11 scaling across ring sizes $N \in \{4, \dots, 1024\}$ at Set-III ($20$ seeded repetitions after $3$ warm-up runs per point) showing (a) mean signing and verification latency ($\pm 1$ standard deviation) and (b) serialized signature size in KiB.}
+\label{fig:latency_scaling}
+\end{figure*}
+
+Theorems~\ref{thm:rb_anon} and~\ref{thm:rb_soundness} establish completeness, anonymity and division-free M-SIS soundness.
+
+\begin{theorem}[Completeness and CPA Anonymity]
+\label{thm:rb_anon}
+\RBPLATRS{} achieves exact completeness across all $N \ge 2$ without carry-boundary restarts. Under $\mathsf{M\text{-}LWE}_{k,\ell,q,\eta}$, $\mathsf{M\text{-}LWE}_{k,\ell,q,1}$ and $\mathsf{M\text{-}LWE}_{2k,\ell,q,\eta}$ in the random oracle model, \RBPLATRS{} satisfies CPA anonymity without secret confirmation openings.
+\end{theorem}
+
+\begin{proof}
+Since $b_{j,r}^2 = b_{j,r} \in \{0,1\}$, $g_{j,r} = f_{j,r}(c - f_{j,r}) = d_{j,r} + c \, c_{\mathsf{bin},j,r}$ holds identically over $\Rq$, giving $\hat{\mathbf{A}}_{\mathsf{bin}} = \mathbf{A}_{\mathsf{bin}}$. Expanding $f_{0,r_0} f_{1,r_1}$ yields $\sum_{r_0,r_1} f_{0,r_0}f_{1,r_1}\tilde{\mathbf{p}}_{(r_0,r_1)} = \mathbf{U}_0 + c\mathbf{U}_1 + c^2\mathbf{p}_\pi$. Substituting $\mathbf{z}_{\mathsf{acc}}$ and $\hat{\mathbf{u}} = \mathbf{p}_\pi + \mathbf{H}\boldsymbol{\varrho}$ into~\eqref{eq:rb_acc_ver} yields $\hat{\mathbf{E}}_0 = \mathbf{E}_0$. Box rejection makes $(\mathbf{z}_{\mathsf{key}}, \mathbf{z}_{\mathsf{acc}}, \mathbf{z}_b)$ uniform on their acceptance ranges while joint Gaussian rejection hides $(\{f_{j,r}\}, \mathbf{r}, \mathbf{e}_3, \mathbf{e}_4)$~\cite{lyubashevsky2012aborts}. Programming $H_3$ then reduces hiding of $(\hat{\mathbf{u}}, \mathbf{E}_1, \mathbf{B}_{\mathsf{bin}}, \boldsymbol{\tau}_{\mathsf{link}}, \mathbf{c}_1, \mathbf{c}_2)$ to rank-$\ell$ M-LWE.
+\end{proof}
+
+\begin{theorem}[Division-Free Ring Unforgeability, Linkability and Traceability]
+\label{thm:rb_soundness}
+In the random oracle model, \RBPLATRS{} achieves index-free ring unforgeability without $\Confirm$, $\Link_{\mathsf{hon}}$ soundness and authority traceability under $\mathsf{M\text{-}SIS}$ and $\mathsf{M\text{-}LWE}$ without dividing witnesses in $\Rq$.
+\end{theorem}
+
+\begin{proof}
+Two forks from one first move~\cite{bellare2006multisig} produce three accepting transcripts at pairwise unit-separated challenges $c_0, c_1, c_2 \in \Rq^\times$. Three-point elimination on $\hat{\mathbf{A}}_{\mathsf{bin}}$ extracts binary one-hot selectors isolating a unique cell $(\pi_0^*, \pi_1^*)$ unless a short M-SIS vector of $\mathbf{G}$ is found. Grid padding guarantees $\tilde{\mathbf{p}}_{(\pi_0^*,\pi_1^*)} = \mathbf{p}_{\pi^*} \in R$ for some $0 \le \pi^* < N$. Across $t \in \{0,1,2\}$,~\eqref{eq:rb_acc_ver} yields $\mathbf{E}_0 + c_t \mathbf{E}_1 + c_t^2 (\hat{\mathbf{u}} - \mathbf{p}_{\pi^*}) = \mathbf{H}\mathbf{z}_{\mathsf{acc}}^{(t)}$ after subtracting extracted $\mathbf{U}_0, \mathbf{U}_1$. The division-free Vandermonde identity
+\begin{equation}
+\label{eq:vdm_extract}
+\begin{aligned}
+&\mathbf{H}\bigl((c_2 - c_1)\mathbf{z}_{\mathsf{acc}}^{(0)} + (c_0 - c_2)\mathbf{z}_{\mathsf{acc}}^{(1)} + (c_1 - c_0)\mathbf{z}_{\mathsf{acc}}^{(2)}\bigr) \\
+&\qquad = (c_1 - c_0)(c_2 - c_0)(c_2 - c_1)\bigl(\hat{\mathbf{u}} - \mathbf{p}_{\pi^*}\bigr)
+\end{aligned}
+\end{equation}
+forces $\hat{\mathbf{u}} - \mathbf{p}_{\pi^*} \in \operatorname{Im}(\mathbf{H})$ or yields a short M-SIS solution on $\mathbf{H}$.
+
+For unforgeability on an uncorrupted ring $R$, set $\bar{c} = c_1 - c_0 \ne 0$ and $\bar{\mathbf{z}} = \mathbf{z}^{(1)} - \mathbf{z}^{(0)}$. Subtracting $\bar{c}\mathbf{w}_{\pi^*}$ of honest member $\pi^*$ gives the division-free kernel vector $\mathbf{w}^\star = \bar{\mathbf{z}}_{\mathsf{key}} - \bar{c}\mathbf{w}_{\pi^*}$ of norm at most $2(\gamma - \omega\eta) + 2\omega\eta = 4{,}194{,}302 < q/2$, solving M-SIS unless $\mathsf{sk}_{\pi^*}$ was recovered against M-LWE. For $\Link_{\mathsf{hon}}$ soundness on $\boldsymbol{\tau}_1 = \boldsymbol{\tau}_2$, inline row~5 locks $\mathbf{c}_2^{(j)}$ to $\bar{\mathbf{z}}_{s_2}^{(j)}$. Cross-multiplying $\bar{c}_j \boldsymbol{\tau}_j$ then yields $\mathbf{A}_{\mathsf{event}}(\bar{c}_2 \bar{\mathbf{z}}_{s_2}^{(1)} - \bar{c}_1 \bar{\mathbf{z}}_{s_2}^{(2)}) + (\bar{c}_2 \bar{\mathbf{z}}_{e_{\mathsf{tag}}}^{(1)} - \bar{c}_1 \bar{\mathbf{z}}_{e_{\mathsf{tag}}}^{(2)}) = \mathbf{0}$ without division. Finally, $\|\mathbf{z}_r\|_2^2 + \|\mathbf{z}_{e_3}\|_2^2 \le 64{,}000^2$, $\|\mathbf{z}_{e_4}\|_\infty \le 6{,}120$ and M-LWE-hidden ternary $(\mathbf{S}_{\TA}, \mathbf{E}_{\TA})$ keep $\|\tilde{\mathbf{P}}_2 - \mathbf{P}_{2,\pi^*}\|_\infty \le 350{,}000$, while non-signer collisions fall below $(N-1)(700{,}001/q)^{1280} < 2^{-4{,}570}$.
+\end{proof}
+
+\section{Experimental and Formal Verification}
+\label{sec:experiments}
+
+All benchmarks ran single-threaded C11 binaries (\texttt{clang~22.1.4 -O3}) on an AMD Ryzen Threadripper 7960X workstation (384~GB DDR5). The test harness links directly against the unmodified \PLATRS{} C11 library~\cite{zhang2026platrs_code} at Set-III ($d=256, q=8{,}380{,}417, k=5, \ell=6, \eta=3, \omega=20$) with fixed seeds and zero discarded runs.
+
+\subsection{Live C11 Cryptanalysis and Mechanized Lean~4 Audit}
+\label{subsec:exp_attacks}
+
+\begin{table}[!t]
+\centering
+\caption{Empirical Attack and Defense Rates Across $500$ Seeded Trials Per Vector at Set-III ($N = 16$, $d = 256$, $q = 8{,}380{,}417$)}
+\label{tab:attack_trials}
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Vector & Evaluated Security Property & \PLATRS{} & \RBPLATRS{} \\
+\midrule
+\textsf{ATK-1a} & Public $\Verify$ (\texttt{ENOBIND} fail) & $500/500$ & $0/500$ \\
+\textsf{ATK-1b} & Outsider Alg.~2 forgery win & $500/500$ & $0/500$ \\
+\textsf{ATK-2} & Non-binary $b_{j,1} \in \{2..6\}$ win & $500/500$ & $0/500$ \\
+\textsf{ATK-3} & Innocent-victim $\Link_{\mathsf{hon}}$ frame & $500/500$ & $0/500$ \\
+\textsf{ATK-4a} & C11 noise-inflation $\Judge$ evade & $500/500$ & $0/500$ \\
+\textsf{ATK-4b} & Tight $B=500$ $\Judge$ evade & $500/500$ & $0/500$ \\
+\textsf{ATK-5} & Prop.~4 $\|w\|_\infty > 1{,}000$ blowup & $500/500$ & N/A \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Mechanized Zero-\texttt{sorry} Lean~4.31.0 Modules in \texttt{VerifiedRBPLATRS} (\texttt{mathlib v4.31.0}, Cold Compile $30.84$~s)}
+\label{tab:lean_modules}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+Lean~4 Module & Thms & Mechanized Guarantees \\
+\midrule
+\texttt{ZqCyclotomicExtraction} & $7$ & $(1+X)^{-1}$ norm \& div-free M-SIS \\
+\texttt{UnboundRingAndFraming} & $7$ & Forge, \texttt{cdecomp} \& framing proofs \\
+\texttt{RingBoundAccumulator} & $7$ & 2D bridge, padding \& Vandermonde \\
+\texttt{PerBlockNormInlineTrace} & $7$ & Inline $\mathbf{c}_2$ lock \& trace uniqueness \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[!t]
+\centering
+\caption{Single-Core Native C11 Latency (Mean $\pm$ SD Over $20$ Runs After $3$ Warm-Ups) and Bit-Packed Signature Size at Set-III}
+\label{tab:scaling_sweep}
+\footnotesize
+\setlength{\tabcolsep}{5.2pt}
+\begin{tabular}{@{}rrrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Size (KiB)} & \multicolumn{2}{c}{\PLATRS{} Latency (ms)} & \multicolumn{4}{c}{Proposed \RBPLATRS{} Latency (ms)} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(l){7-10}
+$N$ & $(B_0, B_1)$ & \PLATRS{} & \RBPLATRS{} & $\Sign$ & $\Verify\text{-}\mathsf{At}$ & $\Sign$ & Pub.~$\Verify$ & $\Open$ & $\Judge$ \\
+\midrule
+$4$ & $(2, 2)$ & $83.25$ & $86.41$ & $9.96 \pm 0.63$ & $3.88 \pm 0.12$ & $36.51 \pm 40.75$ & $3.39 \pm 0.11$ & $0.71$ & $4.10 \pm 0.24$ \\
+$8$ & $(3, 3)$ & $86.25$ & $87.03$ & $10.04 \pm 0.04$ & $3.90 \pm 0.02$ & $40.64 \pm 27.09$ & $3.49 \pm 0.03$ & $0.69$ & $4.16 \pm 0.05$ \\
+$16$ & $(4, 4)$ & $89.25$ & $87.66$ & $10.37 \pm 0.11$ & $4.00 \pm 0.08$ & $34.04 \pm 28.20$ & $3.68 \pm 0.03$ & $0.69$ & $4.34 \pm 0.02$ \\
+$32$ & $(6, 6)$ & $92.25$ & $88.91$ & $10.84 \pm 0.48$ & $4.08 \pm 0.04$ & $48.79 \pm 38.53$ & $4.20 \pm 0.06$ & $0.69$ & $4.94 \pm 0.25$ \\
+$64$ & $(8, 8)$ & $95.25$ & $90.16$ & $11.05 \pm 0.10$ & $4.15 \pm 0.05$ & $40.46 \pm 36.32$ & $4.78 \pm 0.03$ & $0.69$ & $5.44 \pm 0.03$ \\
+$128$ & $(12, 11)$ & $98.25$ & $92.34$ & $11.35 \pm 0.06$ & $4.23 \pm 0.02$ & $60.12 \pm 43.77$ & $6.13 \pm 0.09$ & $0.69$ & $6.81 \pm 0.08$ \\
+$256$ & $(16, 16)$ & $101.25$ & $95.16$ & $11.79 \pm 0.12$ & $4.36 \pm 0.06$ & $152.45 \pm 120.91$ & $8.58 \pm 0.20$ & $0.69$ & $9.24 \pm 0.13$ \\
+$512$ & $(23, 23)$ & $104.25$ & $99.53$ & $12.11 \pm 0.14$ & $4.43 \pm 0.05$ & $131.72 \pm 90.49$ & $13.55 \pm 0.17$ & $0.69$ & $14.15 \pm 0.26$ \\
+$1024$ & $(32, 32)$ & $107.25$ & $105.16$ & $12.46 \pm 0.07$ & $4.49 \pm 0.02$ & $324.79 \pm 277.71$ & $22.12 \pm 0.80$ & $0.69$ & $22.72 \pm 0.28$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:attack_trials} reports live execution results over $500$ seeded trials per attack and defense vector. Against unmodified \PLATRS{}, \texttt{platrs2\_verify} returned \texttt{PLATRS2\_ENOBIND} (\texttt{-4}) in $500/500$ runs. Outsider keypairs absent from $R$ passed Algorithm~2 verification and triggered $\Judge = \mathsf{acquit}$ in $500/500$ runs (\textsf{ATK-1}). Non-binary selectors $b_{j,1} \in \{2, 3, 4, 5, 6\}$ passed \texttt{sel\_rowsum\_ok} and \texttt{sel\_open} in $500/500$ runs with maximum remainder $|\mathrm{lo}| = 4{,}096 = 2^{K_A-1}$ (\textsf{ATK-2}). Uncoupled \texttt{L2\_T} and \texttt{L2\_ET} witness blocks framed innocent members inside $\Link_{\mathsf{hon}}$ in $500/500$ runs (\textsf{ATK-3}). Noise-inflation double-signing defeated $\Judge$ in $500/500$ C11 runs and $500/500$ tight $B=500$ runs with mean residual $4{,}564.3 > 1{,}296$ (\textsf{ATK-4}). Every random sparse challenge pair $(c^*, c')$ proved invertible in $\Rq$ yet violated Proposition~4 in $500/500$ runs with mean quotient norm $4{,}173{,}643.6$ (\textsf{ATK-5}). Under \RBPLATRS{}, all $500$ honest pairings passed public $\Verify$, $\Link$ and $\Judge$, while every adversarial vector succeeded in $0/500$ runs.
+
+Table~\ref{tab:lean_modules} summarizes our companion formalization~\cite{xu2026verified_rb_platrs} in Lean~4.31.0~\cite{moura2021lean4} over \texttt{mathlib v4.31.0}~\cite{mathlib2020}. All twenty-eight theorems compile cold with warnings treated as errors in $30.84$~s and depend only on standard Lean foundational axioms (\texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}).
+
+\subsection{Single-Core Latency and Signature Size Scaling}
+\label{subsec:exp_scaling}
+
+Fig.~\ref{fig:latency_scaling} and Table~\ref{tab:scaling_sweep} compare latency and bit-packed signature sizes across $N \in \{4, \dots, 1024\}$. Public \texttt{platrs2\_verify} fails unconditionally whereas \texttt{platrs2\_verify\_at} leaks $\pi$ explicitly. By contrast, \RBPLATRS{} runs index-free public verification in $3.39$~ms at $N=4$ and $8.58$~ms at $N=256$. At $N=1024$, public verification finishes in $22.12$~ms, authority decryption takes $0.69$~ms and dispute $\Judge$ finishes in $22.72$~ms. Omitting reconstructed commitments from $\sigma$ and packing Gaussian selectors into $10$-bit coefficients shrinks \RBPLATRS{} below \PLATRS{} across all $N \ge 16$. Signatures measure $95.16$~KiB versus $101.25$~KiB at $N=256$ and $105.16$~KiB versus $107.25$~KiB at $N=1024$. Signing averages $5.7$ to $10.4$ joint rejection attempts ($34.04$~ms at $N=16$ and $324.79$~ms at $N=1024$). That balance trades offline signer computation for fast public verification.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+This preliminary study showed that omitting ring-key accumulation from public verification while dividing witnesses over $\Rq$ breaks module-lattice accountable ring signatures. Five concrete vulnerabilities in \PLATRS{} and its C11 codebase permitted outsider endorsement forgery, non-binary selector acceptance, victim framing, traceability evasion and $4{,}190$-fold M-SIS norm blowup. To repair all five failures, \RBPLATRS{} combined a padded two-dimensional bilinear ring accumulator with untruncated selector commitment hashing and inline ciphertext coupling. Per-block Gaussian $\ell_2$ and $\ell_\infty$ norm gates paired with division-free relaxed M-SIS extraction restored end-to-end consortium accountability. Native C11 benchmarks and twenty-eight zero-\texttt{sorry} Lean~4.31.0 theorems confirmed zero adversarial wins across two thousand trials. Measurements also verified smaller signatures across $N \ge 16$ alongside $3.39$--$22.12$~ms public verification up to $N = 1024$. Future work will integrate recursive module-lattice folding to compress bilinear accumulator evaluation for rings exceeding ten thousand validators.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

@@ -1,0 +1,10 @@
+.lake/
+.build/
+logs/
+prompts/
+*.olean
+*.olean.private
+*.olean.server
+*.ilean
+*.tmp
+audit_output.txt
