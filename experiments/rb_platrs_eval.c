@@ -1,12 +1,21 @@
 /*
- * rb_platrs_eval.c -- Reproducible C11 Cryptanalysis of PLATRS (arXiv:2611.30453v1,
- * JackAugust/PLATRS) and Full Reference Implementation + Single-Core Benchmarks of
- * RB-PLATRS (Ring-Bound Accountable Lattice Ring Signatures).
+ * rb_platrs_eval.c -- Preliminary C11 Evaluation Harness for PLATRS
+ * (arXiv:2611.30453v1, JackAugust/PLATRS) and Candidate Repair RB-PLATRS.
  *
  * Links directly against the unmodified official JackAugust/PLATRS C11 arithmetic
  * and protocol modules (params.c, poly.c, ntt.c, xof.c, distributions.c,
  * hash_utils.c, mlwe.c, zk_proof.c, platrs.c, commit.c, transcript.c, sel.c,
  * lin2.c, platrs2.c) under Set-III (d=256, q=8380417, k=5, l=6, eta=3, omega=20).
+ *
+ * Scope notes:
+ *  - ATK-2, ATK-3, and ATK-4a execute directly against unmodified official PLATRS
+ *    functions (platrs2_sign, platrs2_verify_at, platrs2_verify, platrs2_link,
+ *    platrs2_open, platrs2_judge, sel_rowsum_ok, sel_open).
+ *  - Because platrs2_verify() in the official repository explicitly returns
+ *    PLATRS2_ENOBIND (-4) (documented in include/platrs2.h) and omits u_hat,
+ *    ATK-1b and ATK-4b evaluate our local C11 model of Paper Algorithms 1 and 2.
+ *  - ATK-5 evaluates exact CRT-NTT cyclotomic ring inversion in R_q to test the
+ *    norm bound stated in Appendix B-G Proposition 22 (arXiv:2611.30453v1).
  */
 #include "params.h"
 #include "poly.h"
@@ -554,6 +563,7 @@ typedef struct {
 
 typedef struct {
     int N, B0, B1, cols_G;
+    uint8_t pp_ring_digest[32]; /* SHAKE256 digest binding (pp, ring) into H_3 */
     poly_t *p_ntt;           /* (B0 * B1) * (2k) pre-NTT'd ring public keys */
     commit_mat_t G;          /* k x cols_G */
     commit_mat_t G_ntt;
@@ -706,6 +716,23 @@ static void rb_ring_prepare(rb_ring_ctx_t *rc, const rb_pp_t *rpp,
         for (int c = 0; c < rc->cols_G; c++)
             sample_uniform_range(&rc->G.m[r * rc->cols_G + c], 1, d, q - 1, q, &grng);
     commit_mat_to_ntt_copy(&rc->G_ntt, &rc->G);
+
+    /* Precompute 32-byte SHAKE256 domain digest over public parameters and ring R */
+    transcript_t rtr;
+    tr_init(&rtr, "RBPLATRS/PP_RING/v1");
+    tr_absorb_u64(&rtr, (uint64_t)N);
+    for (int i = 0; i < k; i++)
+        for (int j = 0; j < rpp->par.l; j++) {
+            tr_absorb_poly(&rtr, &rpp->A.m[i][j], d, q);
+            tr_absorb_poly(&rtr, &rpp->B.m[i][j], d, q);
+            tr_absorb_poly(&rtr, &rpp->P_TA.m[i][j], d, q);
+        }
+    for (int idx = 0; idx < N; idx++)
+        for (int i = 0; i < k; i++) {
+            tr_absorb_poly(&rtr, &ring[idx].P1.v[i], d, q);
+            tr_absorb_poly(&rtr, &ring[idx].P2.v[i], d, q);
+        }
+    tr_challenge(&rtr, rc->pp_ring_digest, 32);
 }
 
 static void rb_ring_free(rb_ring_ctx_t *rc) {
@@ -826,6 +853,7 @@ static void rb_absorb_all(transcript_t *tr, const char *msg, const char *ev,
     const int k = rpp->par.k, l = rpp->par.l, d = rpp->par.d;
     const int64_t q = rpp->par.q;
     tr_init(tr, "RBPLATRS/v1");
+    tr_absorb(tr, rc->pp_ring_digest, 32);
     tr_absorb(tr, msg, strlen(msg));
     tr_absorb(tr, ev, strlen(ev));
     tr_absorb_u64(tr, (uint64_t)rc->N);
@@ -1335,6 +1363,765 @@ static int rb_judge(const rb_pp_t *rpp, const rb_ring_ctx_t *rc,
 }
 
 /* =========================================================================
+ * Additional Active End-to-End Evaluation Helpers (Second-Reviewed)
+ * ========================================================================= */
+
+/* ATK-4b: Full local Algorithm 1-2 signature verification at B = 500, beta_trace = 1296
+ * with y = 0, fresh e_tag (Link = 0), and (r, e3, e4) in S_25. */
+static int alg2_b500_noise_evade_full(const platrs_pp_t *pp, const platrs_params_t *pr,
+                                      const platrs_pk_t *ring, const platrs_sk_t *sk_att,
+                                      int attacker, int N, platrs2_ctx_t *p2ctx,
+                                      rng_t *rng, int64_t *max_res_out) {
+    const int k = pr->k, l = pr->l, d = pr->d;
+    const int64_t q = pr->q;
+
+    commit_mat_t H, H_ntt;
+    uint8_t hseed[32];
+    platrs_shake256(hseed, 32, (const uint8_t *)"PLATRS/ALG2/H", 13);
+    init_any_mat(&H, 2 * k, ALG2_MH, d, q, hseed, 32);
+    commit_mat_to_ntt_copy(&H_ntt, &H);
+
+    poly_t rho[ALG2_MH], Hrho[2 * PLATRS_K_MAX], u_hat[2 * PLATRS_K_MAX];
+    sample_uniform_small(rho, ALG2_MH, d, pr->eta, q, rng);
+    commit_eval_ntt_fast(Hrho, &H_ntt, rho, d);
+    for (int i = 0; i < k; i++) {
+        poly_add(&u_hat[i], &ring[attacker].P1.v[i], &Hrho[i], d, q);
+        poly_add(&u_hat[k + i], &ring[attacker].P2.v[i], &Hrho[k + i], d, q);
+    }
+
+    const char *msg = "evade-b500-tx";
+    const char *ev  = "ev-double-spend";
+    mat_kl_t Aev;
+    hash_ev_mat(&Aev, "PLATRS2/H1/event", ev, k, l, d, q);
+
+    poly_t etag_alt[PLATRS_K_MAX], r_p[PLATRS_K_MAX], e3_p[PLATRS_L_MAX], e4_p[PLATRS_L_MAX];
+    sample_uniform_small(etag_alt, k, d, pr->eta, q, rng);
+    vec_k_t tau;
+    mat_kl_mul_vec_l(&tau, &Aev, &sk_att->s2, k, l, d, q);
+    vec_add(tau.v, tau.v, etag_alt, k, d, q);
+
+    sample_uniform_range(r_p, k, d, 25, q, rng);
+    sample_uniform_range(e3_p, l, d, 25, q, rng);
+    sample_uniform_range(e4_p, l, d, 25, q, rng);
+
+    vec_l_t c1, c2, enc;
+    mat_kl_transpose_mul(&c1, &pp->B, (const vec_k_t *)r_p, k, l, d, q);
+    vec_add(c1.v, c1.v, e3_p, l, d, q);
+    mat_kl_transpose_mul(&c2, &pp->P_TA, (const vec_k_t *)r_p, k, l, d, q);
+    vec_add(c2.v, c2.v, e4_p, l, d, q);
+    mlwe_encode(&enc, &ring[attacker].P2, pr);
+    vec_add(c2.v, c2.v, enc.v, l, d, q);
+
+    /* Adversary sets algebraic mask y = 0 -> T_tilde = 0 */
+    poly_t T_zero;
+    poly_zero(&T_zero, d);
+
+    sel_witness_t *ws = (sel_witness_t *)calloc(1, sizeof(sel_witness_t));
+    sel_proof_t *spf = (sel_proof_t *)calloc(1, sizeof(sel_proof_t));
+    int digits[SEL_KAPPA_MAX] = {0};
+    sel_digits(attacker, p2ctx->kappa, p2ctx->beta, digits);
+    sel_commit(&p2ctx->sel, ws, digits, rng);
+
+    transcript_t tr;
+    tr_init(&tr, "PLATRS/ALG2");
+    tr_absorb(&tr, msg, strlen(msg));
+    tr_absorb(&tr, ev, strlen(ev));
+    for (int i = 0; i < N; i++) tr_absorb_poly(&tr, &ring[i].P1.v[0], d, q);
+    for (int i = 0; i < 2 * k; i++) tr_absorb_poly(&tr, &u_hat[i], d, q);
+    for (int i = 0; i < k; i++) tr_absorb_poly(&tr, &tau.v[i], d, q);
+    for (int i = 0; i < l; i++) { tr_absorb_poly(&tr, &c1.v[i], d, q); tr_absorb_poly(&tr, &c2.v[i], d, q); }
+    for (int i = 0; i < 3 * k + 2 * l; i++) tr_absorb_poly(&tr, &T_zero, d, q);
+    sel_absorb(&tr, &p2ctx->sel, ws);
+
+    poly_t ch, xx;
+    sparse_chal_platrs(&ch, &tr, d, q, pr->omega);
+    tr_challenge_poly(&tr, &xx, d, q, 1);
+    sel_respond(spf, &p2ctx->sel, ws, &xx);
+
+    /* Responses z = 0 + c * w */
+    poly_t z_s1[PLATRS_L_MAX], z_e1[PLATRS_K_MAX], z_s2[PLATRS_L_MAX], z_e2[PLATRS_K_MAX];
+    poly_t z_etag[PLATRS_K_MAX], z_r[PLATRS_K_MAX], z_e3[PLATRS_L_MAX], z_e4[PLATRS_L_MAX];
+    poly_t z_rho[ALG2_MH];
+    int ver_ok = 1;
+    #define MUL_CHK500(zarr, warr, len) \
+        for (int ii = 0; ii < (len); ii++) { \
+            poly_mul(&(zarr)[ii], &ch, &(warr)[ii], d, q); \
+            if (poly_norm_inf(&(zarr)[ii], d, q) > 500) ver_ok = 0; \
+        }
+    MUL_CHK500(z_s1, sk_att->s1.v, l);
+    MUL_CHK500(z_e1, sk_att->e1.v, k);
+    MUL_CHK500(z_s2, sk_att->s2.v, l);
+    MUL_CHK500(z_e2, sk_att->e2.v, k);
+    MUL_CHK500(z_etag, etag_alt, k);
+    MUL_CHK500(z_r, r_p, k);
+    MUL_CHK500(z_e3, e3_p, l);
+    MUL_CHK500(z_e4, e4_p, l);
+    MUL_CHK500(z_rho, rho, ALG2_MH);
+    #undef MUL_CHK500
+
+    /* Run full Algorithm 2 verifier equations M_tilde z - c u_tilde == T_tilde (= 0) + selection checks */
+    if (!sel_rowsum_ok(&p2ctx->sel, spf, &xx)) ver_ok = 0;
+    if (!sel_open(&p2ctx->sel, spf, &xx, (int64_t)1 << (p2ctx->sel.KA - 1), NULL)) ver_ok = 0;
+
+    poly_t Hz_rho[2 * PLATRS_K_MAX], tmp;
+    commit_eval_ntt_fast(Hz_rho, &H_ntt, z_rho, d);
+    vec_k_t kv, kv2;
+    vec_l_t lv;
+    mat_kl_mul_vec_l(&kv, &pp->A, (const vec_l_t *)z_s1, k, l, d, q);
+    vec_add(kv.v, kv.v, z_e1, k, d, q);
+    vec_add(kv.v, kv.v, Hz_rho, k, d, q);
+    for (int i = 0; i < k; i++) {
+        poly_mul(&tmp, &ch, &u_hat[i], d, q);
+        poly_sub(&kv.v[i], &kv.v[i], &tmp, d, q);
+        if (!poly_equal(&kv.v[i], &T_zero, d)) ver_ok = 0;
+    }
+    mat_kl_mul_vec_l(&kv2, &pp->B, (const vec_l_t *)z_s2, k, l, d, q);
+    vec_add(kv2.v, kv2.v, z_e2, k, d, q);
+    vec_k_t p2_z = kv2;
+    vec_add(kv2.v, kv2.v, Hz_rho + k, k, d, q);
+    for (int i = 0; i < k; i++) {
+        poly_mul(&tmp, &ch, &u_hat[k + i], d, q);
+        poly_sub(&kv2.v[i], &kv2.v[i], &tmp, d, q);
+        if (!poly_equal(&kv2.v[i], &T_zero, d)) ver_ok = 0;
+    }
+    mat_kl_mul_vec_l(&kv, &Aev, (const vec_l_t *)z_s2, k, l, d, q);
+    vec_add(kv.v, kv.v, z_etag, k, d, q);
+    for (int i = 0; i < k; i++) {
+        poly_mul(&tmp, &ch, &tau.v[i], d, q);
+        poly_sub(&kv.v[i], &kv.v[i], &tmp, d, q);
+        if (!poly_equal(&kv.v[i], &T_zero, d)) ver_ok = 0;
+    }
+    mat_kl_transpose_mul(&lv, &pp->B, (const vec_k_t *)z_r, k, l, d, q);
+    vec_add(lv.v, lv.v, z_e3, l, d, q);
+    for (int i = 0; i < l; i++) {
+        poly_mul(&tmp, &ch, &c1.v[i], d, q);
+        poly_sub(&lv.v[i], &lv.v[i], &tmp, d, q);
+        if (!poly_equal(&lv.v[i], &T_zero, d)) ver_ok = 0;
+    }
+    mat_kl_transpose_mul(&lv, &pp->P_TA, (const vec_k_t *)z_r, k, l, d, q);
+    vec_add(lv.v, lv.v, z_e4, l, d, q);
+    vec_l_t enc_z2;
+    mlwe_encode(&enc_z2, &p2_z, pr);
+    vec_add(lv.v, lv.v, enc_z2.v, l, d, q);
+    for (int i = 0; i < l; i++) {
+        poly_mul(&tmp, &ch, &c2.v[i], d, q);
+        poly_sub(&lv.v[i], &lv.v[i], &tmp, d, q);
+        if (!poly_equal(&lv.v[i], &T_zero, d)) ver_ok = 0;
+    }
+
+    vec_k_t rec;
+    mlwe_decrypt(&rec, &pp->S_TA, &c1, &c2, pr);
+    int64_t max_res = 0;
+    for (int j = 0; j < k; j++)
+        for (int c = 0; c < d; c++) {
+            int64_t df = llabs(poly_centered(rec.v[j].c[c] - ring[attacker].P2.v[j].c[c], q));
+            if (df > max_res) max_res = df;
+        }
+    *max_res_out = max_res;
+
+    int matched_any = 0;
+    for (int i = 0; i < N; i++) {
+        int m = 1;
+        for (int j = 0; j < k && m; j++)
+            for (int c = 0; c < d; c++)
+                if (llabs(poly_centered(rec.v[j].c[c] - ring[i].P2.v[j].c[c], q)) > 1296)
+                    m = 0;
+        if (m) matched_any = 1;
+    }
+
+    commit_mat_free(&H);
+    free(H_ntt.m);
+    free(ws);
+    free(spf);
+    return (ver_ok && !matched_any) ? 1 : 0;
+}
+
+/* Defense 2: Active non-binary selector prover against RB-PLATRS.
+ * Commits honestly before H_3 to non-binary b0[1] = b_bad in {2..6}, b0[0] = 1 - b_bad,
+ * passes all norm gates in Steps 1-3 of rb_verify, and tests whether rb_verify rejects. */
+static int rb_active_nonbinary_attempt(rb_sig_t *sig, const rb_pp_t *rpp, const rb_ring_ctx_t *rc,
+                                       const platrs_sk_t *sk, const platrs_pk_t *pk, int pi,
+                                       int64_t b_bad, const char *msg, const char *ev, rng_t *rng) {
+    const int k = rpp->par.k, l = rpp->par.l, d = rpp->par.d, omega = rpp->par.omega;
+    const int64_t q = rpp->par.q;
+    const int B0 = rc->B0, B1 = rc->B1, alf = B0 + B1;
+    const int pi1 = pi % B1;
+
+    mat_kl_t Aev, Aev_ntt;
+    hash_ev_mat(&Aev, "RBPLATRS/H1/event", ev, k, l, d, q);
+    mat_kl_to_ntt(&Aev_ntt, &Aev, k, l, d, q);
+
+    poly_t etag[PLATRS_K_MAX];
+    keyed_etag(etag, k, sk->s2.v, l, ev, d, q, rpp->par.eta);
+    mat_kl_mul_vec_l_ntt(&sig->tau, &Aev_ntt, &sk->s2, k, l, d, q);
+    vec_add(sig->tau.v, sig->tau.v, etag, k, d, q);
+
+    poly_t r_enc[PLATRS_K_MAX], e3[PLATRS_L_MAX], e4[PLATRS_L_MAX];
+    sample_chi(r_enc, k, d, 1, q, rng);
+    sample_chi(e3, l, d, 1, q, rng);
+    sample_chi(e4, l, d, 1, q, rng);
+    mat_kl_transpose_mul_ntt(&sig->c1, &rpp->B_ntt, (const vec_k_t *)r_enc, k, l, d, q);
+    vec_add(sig->c1.v, sig->c1.v, e3, l, d, q);
+    mat_kl_transpose_mul_ntt(&sig->c2, &rpp->P_TA_ntt, (const vec_k_t *)r_enc, k, l, d, q);
+    vec_add(sig->c2.v, sig->c2.v, e4, l, d, q);
+    vec_l_t enc_p2;
+    mlwe_encode(&enc_p2, &pk->P2, &rpp->par);
+    vec_add(sig->c2.v, sig->c2.v, enc_p2.v, l, d, q);
+
+    poly_t rho[RB_MH], Hrho[2 * PLATRS_K_MAX];
+    sample_uniform_small(rho, l, d, rpp->par.eta, q, rng);
+    sample_chi(rho + l, 2 * k, d, rpp->par.eta, q, rng);
+    commit_eval_ntt_fast(Hrho, &rpp->H_ntt, rho, d);
+    for (int i = 0; i < k; i++) {
+        poly_add(&sig->u_hat[i], &pk->P1.v[i], &Hrho[i], d, q);
+        poly_add(&sig->u_hat[k + i], &pk->P2.v[i], &Hrho[k + i], d, q);
+    }
+
+    /* Non-binary b0: b0[1] = b_bad in {2..6}, b0[0] = 1 - b_bad (sum = 1, b^2 != b!) */
+    poly_t b0_vec[RB_B_MAX], b1_vec[RB_B_MAX];
+    for (int r = 0; r < B0; r++) poly_zero(&b0_vec[r], d);
+    b0_vec[1].c[0] = b_bad;
+    b0_vec[0].c[0] = (q + 1 - b_bad) % q;
+    for (int r = 0; r < B1; r++) { poly_zero(&b1_vec[r], d); if (r == pi1) b1_vec[r].c[0] = 1; }
+
+    poly_t *va = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    poly_t *vb = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    int built = 0;
+    for (int att = 0; att < 32 && !built; att++) {
+        poly_t a0[RB_B_MAX], a1[RB_B_MAX], rb[RB_MG], ra[RB_MG];
+        poly_zero(&a0[0], d);
+        for (int r = 1; r < B0; r++) {
+            sample_uniform_range(&a0[r], 1, d, 20, q, rng);
+            poly_sub(&a0[0], &a0[0], &a0[r], d, q);
+        }
+        poly_zero(&a1[0], d);
+        for (int r = 1; r < B1; r++) {
+            sample_uniform_range(&a1[r], 1, d, 20, q, rng);
+            poly_sub(&a1[0], &a1[0], &a1[r], d, q);
+        }
+        sample_uniform_small(rb, l, d, rpp->par.eta, q, rng);
+        sample_chi(rb + l, k, d, rpp->par.eta, q, rng);
+        sample_uniform_range(ra, RB_MG, d, RB_MASK_ZB, q, rng);
+
+        for (int i = 0; i < RB_MG; i++) { va[i] = ra[i]; vb[i] = rb[i]; }
+        for (int r = 0; r < B0; r++) {
+            va[RB_MG + r] = a0[r];
+            vb[RB_MG + r] = b0_vec[r];
+            poly_mul(&va[RB_MG + alf + r], &a0[r], &a0[r], d, q);
+            poly_neg(&va[RB_MG + alf + r], &va[RB_MG + alf + r], d, q);
+            poly_t two_ab;
+            poly_mul(&two_ab, &a0[r], &b0_vec[r], d, q);
+            poly_add(&two_ab, &two_ab, &two_ab, d, q);
+            poly_sub(&vb[RB_MG + alf + r], &a0[r], &two_ab, d, q);
+        }
+        for (int r = 0; r < B1; r++) {
+            va[RB_MG + B0 + r] = a1[r];
+            vb[RB_MG + B0 + r] = b1_vec[r];
+            poly_mul(&va[RB_MG + alf + B0 + r], &a1[r], &a1[r], d, q);
+            poly_neg(&va[RB_MG + alf + B0 + r], &va[RB_MG + alf + B0 + r], d, q);
+            if (r == pi1) poly_neg(&vb[RB_MG + alf + B0 + r], &a1[r], d, q);
+            else          vb[RB_MG + alf + B0 + r] = a1[r];
+        }
+        poly_t A_bin[PLATRS_K_MAX];
+        commit_eval_ntt_fast(A_bin, &rc->G_ntt, va, d);
+        commit_eval_ntt_fast(sig->B_bin, &rc->G_ntt, vb, d);
+
+        poly_t U0[2 * PLATRS_K_MAX], U1_a[2 * PLATRS_K_MAX], U1_b[2 * PLATRS_K_MAX], E0[2 * PLATRS_K_MAX];
+        rb_bilinear_accum(U0, rc, a0, a1, k, d);
+        rb_bilinear_accum(U1_a, rc, a0, b1_vec, k, d);
+        rb_bilinear_accum(U1_b, rc, b0_vec, a1, k, d);
+        vec_add(U1_a, U1_a, U1_b, 2 * k, d, q);
+
+        poly_t xi0[RB_MH], xi1[RB_MH], Hxi0[2 * PLATRS_K_MAX], Hxi1[2 * PLATRS_K_MAX];
+        sample_uniform_range(xi0, RB_MH, d, RB_MASK_ACC, q, rng);
+        sample_uniform_small(xi1, l, d, rpp->par.eta, q, rng);
+        sample_chi(xi1 + l, 2 * k, d, rpp->par.eta, q, rng);
+        commit_eval_ntt_fast(Hxi0, &rpp->H_ntt, xi0, d);
+        commit_eval_ntt_fast(Hxi1, &rpp->H_ntt, xi1, d);
+        vec_add(E0, U0, Hxi0, 2 * k, d, q);
+        vec_add(sig->E1, U1_a, Hxi1, 2 * k, d, q);
+
+        poly_t y_s1[PLATRS_L_MAX], y_e1[PLATRS_K_MAX], y_s2[PLATRS_L_MAX], y_e2[PLATRS_K_MAX];
+        poly_t y_etag[PLATRS_K_MAX], y_rho[RB_MH];
+        poly_t y_r[PLATRS_K_MAX], y_e3[PLATRS_L_MAX], y_e4[PLATRS_L_MAX];
+        sample_uniform_range(y_s1, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e1, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_s2, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e2, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_etag, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_rho, RB_MH, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_r, k, d, 500, q, rng);
+        sample_uniform_range(y_e3, l, d, 500, q, rng);
+        sample_uniform_range(y_e4, l, d, 500, q, rng);
+
+        poly_t Hy_rho[2 * PLATRS_K_MAX], T_u1[PLATRS_K_MAX], T_u2[PLATRS_K_MAX], T_tag[PLATRS_K_MAX];
+        poly_t T_c1[PLATRS_L_MAX], T_c2[PLATRS_L_MAX];
+        commit_eval_ntt_fast(Hy_rho, &rpp->H_ntt, y_rho, d);
+        vec_k_t kv, kv2;
+        vec_l_t lv;
+        mat_kl_mul_vec_l_ntt(&kv, &rpp->A_ntt, (const vec_l_t *)y_s1, k, l, d, q);
+        vec_add(kv.v, kv.v, y_e1, k, d, q);
+        vec_add(T_u1, kv.v, Hy_rho, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv2, &rpp->B_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(kv2.v, kv2.v, y_e2, k, d, q);
+        vec_add(T_u2, kv2.v, Hy_rho + k, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv, &Aev_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(T_tag, kv.v, y_etag, k, d, q);
+        mat_kl_transpose_mul_ntt(&lv, &rpp->B_ntt, (const vec_k_t *)y_r, k, l, d, q);
+        vec_add(T_c1, lv.v, y_e3, l, d, q);
+        mat_kl_transpose_mul_ntt(&lv, &rpp->P_TA_ntt, (const vec_k_t *)y_r, k, l, d, q);
+        vec_add(T_c2, lv.v, y_e4, l, d, q);
+        vec_l_t enc_y2;
+        mlwe_encode(&enc_y2, &kv2, &rpp->par);
+        vec_add(T_c2, T_c2, enc_y2.v, l, d, q);
+
+        transcript_t tr;
+        rb_absorb_all(&tr, msg, ev, rpp, rc, &sig->tau, &sig->c1, &sig->c2,
+                      sig->u_hat, E0, sig->E1, sig->B_bin, A_bin,
+                      T_u1, T_u2, T_tag, T_c1, T_c2);
+        if (!rb_challenge_unit(&sig->c_chal, &tr, d, q, omega)) continue;
+        const poly_t *ch = &sig->c_chal;
+
+        poly_t tmp, ch_sq;
+        poly_mul(&ch_sq, ch, ch, d, q);
+        int rej = 0;
+        #define ACT_RESP(zarr, yarr, warr, len, bnd) \
+            for (int ii = 0; ii < (len) && !rej; ii++) { \
+                poly_mul(&tmp, ch, &(warr)[ii], d, q); \
+                poly_add(&(zarr)[ii], &(yarr)[ii], &tmp, d, q); \
+                if (poly_norm_inf(&(zarr)[ii], d, q) > (bnd)) rej = 1; \
+            }
+        ACT_RESP(sig->z_s1, y_s1, sk->s1.v, l, RB_B_KEY_INF);
+        ACT_RESP(sig->z_e1, y_e1, sk->e1.v, k, RB_B_KEY_INF);
+        ACT_RESP(sig->z_s2, y_s2, sk->s2.v, l, RB_B_KEY_INF);
+        ACT_RESP(sig->z_e2, y_e2, sk->e2.v, k, RB_B_KEY_INF);
+        ACT_RESP(sig->z_etag, y_etag, etag, k, RB_B_KEY_INF);
+        ACT_RESP(sig->z_rho, y_rho, rho, RB_MH, RB_B_KEY_INF);
+        ACT_RESP(sig->z_b, ra, rb, RB_MG, RB_B_SEL_ZB);
+        ACT_RESP(sig->z_r, y_r, r_enc, k, RB_B_ENC_INF);
+        ACT_RESP(sig->z_e3, y_e3, e3, l, RB_B_ENC_INF);
+        ACT_RESP(sig->z_e4, y_e4, e4, l, RB_B_ENC_INF);
+        #undef ACT_RESP
+        if (rej) continue;
+        for (int i = 0; i < RB_MH && !rej; i++) {
+            poly_t t1, t2, sh;
+            poly_mul(&t1, ch, &xi1[i], d, q);
+            poly_mul(&t2, &ch_sq, &rho[i], d, q);
+            poly_add(&sh, &t1, &t2, d, q);
+            poly_add(&sig->z_acc[i], &xi0[i], &sh, d, q);
+            if (poly_norm_inf(&sig->z_acc[i], d, q) > RB_B_ACC_INF) rej = 1;
+        }
+        if (rej) continue;
+        for (int r = 0; r < B0; r++) {
+            poly_mul(&tmp, ch, &b0_vec[r], d, q);
+            poly_add(&sig->f0[r], &a0[r], &tmp, d, q);
+        }
+        for (int r = 0; r < B1; r++) {
+            poly_mul(&tmp, ch, &b1_vec[r], d, q);
+            poly_add(&sig->f1[r], &a1[r], &tmp, d, q);
+        }
+        built = 1;
+    }
+    free(va);
+    free(vb);
+    return built;
+}
+
+/* Defense 3: Active ATK-3-style c2 substitution prover against RB-PLATRS.
+ * Commits honestly to u_hat = ring[signer] + H*rho (so E0, T_u1, T_u2, T_tag, T_c1 all match),
+ * while encrypting ring[victim].P2 in c2. */
+static int rb_active_c2_frame_attempt(rb_sig_t *sig, const rb_pp_t *rpp, const rb_ring_ctx_t *rc,
+                                      const platrs_sk_t *sk_att, const platrs_pk_t *pk_att,
+                                      const platrs_pk_t *pk_vic, int pi,
+                                      const char *msg, const char *ev, rng_t *rng) {
+    const int k = rpp->par.k, l = rpp->par.l, d = rpp->par.d, omega = rpp->par.omega;
+    const int64_t q = rpp->par.q;
+    const int B0 = rc->B0, B1 = rc->B1, alf = B0 + B1;
+    const int pi0 = pi / B1, pi1 = pi % B1;
+
+    mat_kl_t Aev, Aev_ntt;
+    hash_ev_mat(&Aev, "RBPLATRS/H1/event", ev, k, l, d, q);
+    mat_kl_to_ntt(&Aev_ntt, &Aev, k, l, d, q);
+
+    poly_t etag[PLATRS_K_MAX];
+    keyed_etag(etag, k, sk_att->s2.v, l, ev, d, q, rpp->par.eta);
+    mat_kl_mul_vec_l_ntt(&sig->tau, &Aev_ntt, &sk_att->s2, k, l, d, q);
+    vec_add(sig->tau.v, sig->tau.v, etag, k, d, q);
+
+    poly_t r_enc[PLATRS_K_MAX], e3[PLATRS_L_MAX], e4[PLATRS_L_MAX];
+    sample_chi(r_enc, k, d, 1, q, rng);
+    sample_chi(e3, l, d, 1, q, rng);
+    sample_chi(e4, l, d, 1, q, rng);
+    mat_kl_transpose_mul_ntt(&sig->c1, &rpp->B_ntt, (const vec_k_t *)r_enc, k, l, d, q);
+    vec_add(sig->c1.v, sig->c1.v, e3, l, d, q);
+    mat_kl_transpose_mul_ntt(&sig->c2, &rpp->P_TA_ntt, (const vec_k_t *)r_enc, k, l, d, q);
+    vec_add(sig->c2.v, sig->c2.v, e4, l, d, q);
+    /* Substitute victim's P2 into c2 while keeping honest u_hat for pk_att! */
+    vec_l_t enc_vic;
+    mlwe_encode(&enc_vic, &pk_vic->P2, &rpp->par);
+    vec_add(sig->c2.v, sig->c2.v, enc_vic.v, l, d, q);
+
+    poly_t rho[RB_MH], Hrho[2 * PLATRS_K_MAX];
+    sample_uniform_small(rho, l, d, rpp->par.eta, q, rng);
+    sample_chi(rho + l, 2 * k, d, rpp->par.eta, q, rng);
+    commit_eval_ntt_fast(Hrho, &rpp->H_ntt, rho, d);
+    for (int i = 0; i < k; i++) {
+        poly_add(&sig->u_hat[i], &pk_att->P1.v[i], &Hrho[i], d, q);
+        poly_add(&sig->u_hat[k + i], &pk_att->P2.v[i], &Hrho[k + i], d, q);
+    }
+
+    poly_t b0_vec[RB_B_MAX], b1_vec[RB_B_MAX];
+    for (int r = 0; r < B0; r++) { poly_zero(&b0_vec[r], d); if (r == pi0) b0_vec[r].c[0] = 1; }
+    for (int r = 0; r < B1; r++) { poly_zero(&b1_vec[r], d); if (r == pi1) b1_vec[r].c[0] = 1; }
+
+    poly_t *va = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    poly_t *vb = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    int built = 0;
+    for (int att = 0; att < 32 && !built; att++) {
+        poly_t a0[RB_B_MAX], a1[RB_B_MAX], rb[RB_MG], ra[RB_MG];
+        sample_zero_sum_sel_masks(a0, B0, d, q, rng);
+        sample_zero_sum_sel_masks(a1, B1, d, q, rng);
+        sample_uniform_small(rb, l, d, rpp->par.eta, q, rng);
+        sample_chi(rb + l, k, d, rpp->par.eta, q, rng);
+        sample_uniform_range(ra, RB_MG, d, RB_MASK_ZB, q, rng);
+        for (int i = 0; i < RB_MG; i++) { va[i] = ra[i]; vb[i] = rb[i]; }
+        for (int r = 0; r < B0; r++) {
+            va[RB_MG + r] = a0[r]; vb[RB_MG + r] = b0_vec[r];
+            poly_mul(&va[RB_MG + alf + r], &a0[r], &a0[r], d, q);
+            poly_neg(&va[RB_MG + alf + r], &va[RB_MG + alf + r], d, q);
+            if (r == pi0) poly_neg(&vb[RB_MG + alf + r], &a0[r], d, q);
+            else          vb[RB_MG + alf + r] = a0[r];
+        }
+        for (int r = 0; r < B1; r++) {
+            va[RB_MG + B0 + r] = a1[r]; vb[RB_MG + B0 + r] = b1_vec[r];
+            poly_mul(&va[RB_MG + alf + B0 + r], &a1[r], &a1[r], d, q);
+            poly_neg(&va[RB_MG + alf + B0 + r], &va[RB_MG + alf + B0 + r], d, q);
+            if (r == pi1) poly_neg(&vb[RB_MG + alf + B0 + r], &a1[r], d, q);
+            else          vb[RB_MG + alf + B0 + r] = a1[r];
+        }
+        poly_t A_bin[PLATRS_K_MAX];
+        commit_eval_ntt_fast(A_bin, &rc->G_ntt, va, d);
+        commit_eval_ntt_fast(sig->B_bin, &rc->G_ntt, vb, d);
+
+        poly_t U0[2 * PLATRS_K_MAX], U1_a[2 * PLATRS_K_MAX], U1_b[2 * PLATRS_K_MAX], E0[2 * PLATRS_K_MAX];
+        rb_bilinear_accum(U0, rc, a0, a1, k, d);
+        rb_bilinear_accum(U1_a, rc, a0, b1_vec, k, d);
+        rb_bilinear_accum(U1_b, rc, b0_vec, a1, k, d);
+        vec_add(U1_a, U1_a, U1_b, 2 * k, d, q);
+        poly_t xi0[RB_MH], xi1[RB_MH], Hxi0[2 * PLATRS_K_MAX], Hxi1[2 * PLATRS_K_MAX];
+        sample_uniform_range(xi0, RB_MH, d, RB_MASK_ACC, q, rng);
+        sample_uniform_small(xi1, l, d, rpp->par.eta, q, rng);
+        sample_chi(xi1 + l, 2 * k, d, rpp->par.eta, q, rng);
+        commit_eval_ntt_fast(Hxi0, &rpp->H_ntt, xi0, d);
+        commit_eval_ntt_fast(Hxi1, &rpp->H_ntt, xi1, d);
+        vec_add(E0, U0, Hxi0, 2 * k, d, q);
+        vec_add(sig->E1, U1_a, Hxi1, 2 * k, d, q);
+
+        poly_t y_s1[PLATRS_L_MAX], y_e1[PLATRS_K_MAX], y_s2[PLATRS_L_MAX], y_e2[PLATRS_K_MAX];
+        poly_t y_etag[PLATRS_K_MAX], y_rho[RB_MH];
+        poly_t y_r[PLATRS_K_MAX], y_e3[PLATRS_L_MAX], y_e4[PLATRS_L_MAX];
+        sample_uniform_range(y_s1, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e1, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_s2, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e2, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_etag, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_rho, RB_MH, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_r, k, d, 500, q, rng);
+        sample_uniform_range(y_e3, l, d, 500, q, rng);
+        sample_uniform_range(y_e4, l, d, 500, q, rng);
+
+        poly_t Hy_rho[2 * PLATRS_K_MAX], T_u1[PLATRS_K_MAX], T_u2[PLATRS_K_MAX], T_tag[PLATRS_K_MAX];
+        poly_t T_c1[PLATRS_L_MAX], T_c2[PLATRS_L_MAX];
+        commit_eval_ntt_fast(Hy_rho, &rpp->H_ntt, y_rho, d);
+        vec_k_t kv, kv2;
+        vec_l_t lv;
+        mat_kl_mul_vec_l_ntt(&kv, &rpp->A_ntt, (const vec_l_t *)y_s1, k, l, d, q);
+        vec_add(kv.v, kv.v, y_e1, k, d, q);
+        vec_add(T_u1, kv.v, Hy_rho, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv2, &rpp->B_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(kv2.v, kv2.v, y_e2, k, d, q);
+        vec_add(T_u2, kv2.v, Hy_rho + k, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv, &Aev_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(T_tag, kv.v, y_etag, k, d, q);
+        mat_kl_transpose_mul_ntt(&lv, &rpp->B_ntt, (const vec_k_t *)y_r, k, l, d, q);
+        vec_add(T_c1, lv.v, y_e3, l, d, q);
+        mat_kl_transpose_mul_ntt(&lv, &rpp->P_TA_ntt, (const vec_k_t *)y_r, k, l, d, q);
+        vec_add(T_c2, lv.v, y_e4, l, d, q);
+        vec_l_t enc_y2;
+        mlwe_encode(&enc_y2, &kv2, &rpp->par);
+        vec_add(T_c2, T_c2, enc_y2.v, l, d, q);
+
+        transcript_t tr;
+        rb_absorb_all(&tr, msg, ev, rpp, rc, &sig->tau, &sig->c1, &sig->c2,
+                      sig->u_hat, E0, sig->E1, sig->B_bin, A_bin,
+                      T_u1, T_u2, T_tag, T_c1, T_c2);
+        if (!rb_challenge_unit(&sig->c_chal, &tr, d, q, omega)) continue;
+        const poly_t *ch = &sig->c_chal;
+
+        poly_t tmp, ch_sq;
+        poly_mul(&ch_sq, ch, ch, d, q);
+        int rej = 0;
+        #define FRM_RESP(zarr, yarr, warr, len, bnd) \
+            for (int ii = 0; ii < (len) && !rej; ii++) { \
+                poly_mul(&tmp, ch, &(warr)[ii], d, q); \
+                poly_add(&(zarr)[ii], &(yarr)[ii], &tmp, d, q); \
+                if (poly_norm_inf(&(zarr)[ii], d, q) > (bnd)) rej = 1; \
+            }
+        FRM_RESP(sig->z_s1, y_s1, sk_att->s1.v, l, RB_B_KEY_INF);
+        FRM_RESP(sig->z_e1, y_e1, sk_att->e1.v, k, RB_B_KEY_INF);
+        FRM_RESP(sig->z_s2, y_s2, sk_att->s2.v, l, RB_B_KEY_INF);
+        FRM_RESP(sig->z_e2, y_e2, sk_att->e2.v, k, RB_B_KEY_INF);
+        FRM_RESP(sig->z_etag, y_etag, etag, k, RB_B_KEY_INF);
+        FRM_RESP(sig->z_rho, y_rho, rho, RB_MH, RB_B_KEY_INF);
+        FRM_RESP(sig->z_b, ra, rb, RB_MG, RB_B_SEL_ZB);
+        FRM_RESP(sig->z_r, y_r, r_enc, k, RB_B_ENC_INF);
+        FRM_RESP(sig->z_e3, y_e3, e3, l, RB_B_ENC_INF);
+        FRM_RESP(sig->z_e4, y_e4, e4, l, RB_B_ENC_INF);
+        #undef FRM_RESP
+        if (rej) continue;
+        for (int i = 0; i < RB_MH && !rej; i++) {
+            poly_t t1, t2, sh;
+            poly_mul(&t1, ch, &xi1[i], d, q);
+            poly_mul(&t2, &ch_sq, &rho[i], d, q);
+            poly_add(&sh, &t1, &t2, d, q);
+            poly_add(&sig->z_acc[i], &xi0[i], &sh, d, q);
+            if (poly_norm_inf(&sig->z_acc[i], d, q) > RB_B_ACC_INF) rej = 1;
+        }
+        if (rej) continue;
+        for (int r = 0; r < B0 && !rej; r++) {
+            if (r == pi0) poly_add(&sig->f0[r], &a0[r], ch, d, q);
+            else          sig->f0[r] = a0[r];
+            int64_t l2f = 0;
+            for (int t = 0; t < d; t++) {
+                int64_t fc = poly_centered(sig->f0[r].c[t], q);
+                if (fc > RB_B_SEL_F || fc < -RB_B_SEL_F) { rej = 1; break; }
+                l2f += fc * fc;
+            }
+            if (l2f > RB_B_SEL_FL2SQ) rej = 1;
+        }
+        for (int r = 0; r < B1 && !rej; r++) {
+            if (r == pi1) poly_add(&sig->f1[r], &a1[r], ch, d, q);
+            else          sig->f1[r] = a1[r];
+            int64_t l2f = 0;
+            for (int t = 0; t < d; t++) {
+                int64_t fc = poly_centered(sig->f1[r].c[t], q);
+                if (fc > RB_B_SEL_F || fc < -RB_B_SEL_F) { rej = 1; break; }
+                l2f += fc * fc;
+            }
+            if (l2f > RB_B_SEL_FL2SQ) rej = 1;
+        }
+        if (!rej) built = 1;
+    }
+    free(va);
+    free(vb);
+    return built;
+}
+
+/* Defense 4: Active noise-inflating double-signer against RB-PLATRS.
+ * Picks fresh e_tag (rb_link == 0), sets y_enc = 0, and inflates (r, e3, e4) inside
+ * RB-PLATRS's verifier gates to produce a full signature passing rb_verify == 0. */
+static int rb_active_noise_inflate_sign(rb_sig_t *sig, const rb_pp_t *rpp, const rb_ring_ctx_t *rc,
+                                        const platrs_sk_t *sk, const platrs_pk_t *pk, int pi,
+                                        const char *msg, const char *ev, rng_t *rng) {
+    const int k = rpp->par.k, l = rpp->par.l, d = rpp->par.d, omega = rpp->par.omega;
+    const int64_t q = rpp->par.q;
+    const int B0 = rc->B0, B1 = rc->B1, alf = B0 + B1;
+    const int pi0 = pi / B1, pi1 = pi % B1;
+
+    mat_kl_t Aev, Aev_ntt;
+    hash_ev_mat(&Aev, "RBPLATRS/H1/event", ev, k, l, d, q);
+    mat_kl_to_ntt(&Aev_ntt, &Aev, k, l, d, q);
+
+    /* Fresh random short e_tag so rb_link == 0 against honest signature */
+    poly_t etag_alt[PLATRS_K_MAX];
+    sample_uniform_small(etag_alt, k, d, rpp->par.eta, q, rng);
+    mat_kl_mul_vec_l_ntt(&sig->tau, &Aev_ntt, &sk->s2, k, l, d, q);
+    vec_add(sig->tau.v, sig->tau.v, etag_alt, k, d, q);
+
+    /* Inflated encryption noise: ~100x larger than honest CBD_1 ternary! */
+    poly_t r_sat[PLATRS_K_MAX], e3_sat[PLATRS_L_MAX], e4_sat[PLATRS_L_MAX];
+    sample_uniform_range(r_sat, k, d, 200, q, rng);
+    sample_uniform_range(e3_sat, l, d, 200, q, rng);
+    sample_uniform_range(e4_sat, l, d, 250, q, rng);
+
+    mat_kl_transpose_mul_ntt(&sig->c1, &rpp->B_ntt, (const vec_k_t *)r_sat, k, l, d, q);
+    vec_add(sig->c1.v, sig->c1.v, e3_sat, l, d, q);
+    mat_kl_transpose_mul_ntt(&sig->c2, &rpp->P_TA_ntt, (const vec_k_t *)r_sat, k, l, d, q);
+    vec_add(sig->c2.v, sig->c2.v, e4_sat, l, d, q);
+    vec_l_t enc_p2;
+    mlwe_encode(&enc_p2, &pk->P2, &rpp->par);
+    vec_add(sig->c2.v, sig->c2.v, enc_p2.v, l, d, q);
+
+    poly_t rho[RB_MH], Hrho[2 * PLATRS_K_MAX];
+    sample_uniform_small(rho, l, d, rpp->par.eta, q, rng);
+    sample_chi(rho + l, 2 * k, d, rpp->par.eta, q, rng);
+    commit_eval_ntt_fast(Hrho, &rpp->H_ntt, rho, d);
+    for (int i = 0; i < k; i++) {
+        poly_add(&sig->u_hat[i], &pk->P1.v[i], &Hrho[i], d, q);
+        poly_add(&sig->u_hat[k + i], &pk->P2.v[i], &Hrho[k + i], d, q);
+    }
+
+    poly_t b0_vec[RB_B_MAX], b1_vec[RB_B_MAX];
+    for (int r = 0; r < B0; r++) { poly_zero(&b0_vec[r], d); if (r == pi0) b0_vec[r].c[0] = 1; }
+    for (int r = 0; r < B1; r++) { poly_zero(&b1_vec[r], d); if (r == pi1) b1_vec[r].c[0] = 1; }
+
+    poly_t *va = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    poly_t *vb = (poly_t *)calloc((size_t)rc->cols_G, sizeof(poly_t));
+    int ok = 0;
+    for (int att = 0; att < 64 && !ok; att++) {
+        poly_t a0[RB_B_MAX], a1[RB_B_MAX], rb[RB_MG], ra[RB_MG];
+        sample_zero_sum_sel_masks(a0, B0, d, q, rng);
+        sample_zero_sum_sel_masks(a1, B1, d, q, rng);
+        sample_uniform_small(rb, l, d, rpp->par.eta, q, rng);
+        sample_chi(rb + l, k, d, rpp->par.eta, q, rng);
+        sample_uniform_range(ra, RB_MG, d, RB_MASK_ZB, q, rng);
+        for (int i = 0; i < RB_MG; i++) { va[i] = ra[i]; vb[i] = rb[i]; }
+        for (int r = 0; r < B0; r++) {
+            va[RB_MG + r] = a0[r]; vb[RB_MG + r] = b0_vec[r];
+            poly_mul(&va[RB_MG + alf + r], &a0[r], &a0[r], d, q);
+            poly_neg(&va[RB_MG + alf + r], &va[RB_MG + alf + r], d, q);
+            if (r == pi0) poly_neg(&vb[RB_MG + alf + r], &a0[r], d, q);
+            else          vb[RB_MG + alf + r] = a0[r];
+        }
+        for (int r = 0; r < B1; r++) {
+            va[RB_MG + B0 + r] = a1[r]; vb[RB_MG + B0 + r] = b1_vec[r];
+            poly_mul(&va[RB_MG + alf + B0 + r], &a1[r], &a1[r], d, q);
+            poly_neg(&va[RB_MG + alf + B0 + r], &va[RB_MG + alf + B0 + r], d, q);
+            if (r == pi1) poly_neg(&vb[RB_MG + alf + B0 + r], &a1[r], d, q);
+            else          vb[RB_MG + alf + B0 + r] = a1[r];
+        }
+        poly_t A_bin[PLATRS_K_MAX];
+        commit_eval_ntt_fast(A_bin, &rc->G_ntt, va, d);
+        commit_eval_ntt_fast(sig->B_bin, &rc->G_ntt, vb, d);
+
+        poly_t U0[2 * PLATRS_K_MAX], U1_a[2 * PLATRS_K_MAX], U1_b[2 * PLATRS_K_MAX], E0[2 * PLATRS_K_MAX];
+        rb_bilinear_accum(U0, rc, a0, a1, k, d);
+        rb_bilinear_accum(U1_a, rc, a0, b1_vec, k, d);
+        rb_bilinear_accum(U1_b, rc, b0_vec, a1, k, d);
+        vec_add(U1_a, U1_a, U1_b, 2 * k, d, q);
+        poly_t xi0[RB_MH], xi1[RB_MH], Hxi0[2 * PLATRS_K_MAX], Hxi1[2 * PLATRS_K_MAX];
+        sample_uniform_range(xi0, RB_MH, d, RB_MASK_ACC, q, rng);
+        sample_uniform_small(xi1, l, d, rpp->par.eta, q, rng);
+        sample_chi(xi1 + l, 2 * k, d, rpp->par.eta, q, rng);
+        commit_eval_ntt_fast(Hxi0, &rpp->H_ntt, xi0, d);
+        commit_eval_ntt_fast(Hxi1, &rpp->H_ntt, xi1, d);
+        vec_add(E0, U0, Hxi0, 2 * k, d, q);
+        vec_add(sig->E1, U1_a, Hxi1, 2 * k, d, q);
+
+        /* Adversary sets y_r = 0, y_e3 = 0, y_e4 = 0 so z_enc = c * w_sat directly */
+        poly_t y_s1[PLATRS_L_MAX], y_e1[PLATRS_K_MAX], y_s2[PLATRS_L_MAX], y_e2[PLATRS_K_MAX];
+        poly_t y_etag[PLATRS_K_MAX], y_rho[RB_MH];
+        sample_uniform_range(y_s1, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e1, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_s2, l, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_e2, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_etag, k, d, RB_MASK_KEY, q, rng);
+        sample_uniform_range(y_rho, RB_MH, d, RB_MASK_KEY, q, rng);
+
+        poly_t Hy_rho[2 * PLATRS_K_MAX], T_u1[PLATRS_K_MAX], T_u2[PLATRS_K_MAX], T_tag[PLATRS_K_MAX];
+        poly_t T_c1[PLATRS_L_MAX], T_c2[PLATRS_L_MAX];
+        commit_eval_ntt_fast(Hy_rho, &rpp->H_ntt, y_rho, d);
+        vec_k_t kv, kv2;
+        mat_kl_mul_vec_l_ntt(&kv, &rpp->A_ntt, (const vec_l_t *)y_s1, k, l, d, q);
+        vec_add(kv.v, kv.v, y_e1, k, d, q);
+        vec_add(T_u1, kv.v, Hy_rho, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv2, &rpp->B_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(kv2.v, kv2.v, y_e2, k, d, q);
+        vec_add(T_u2, kv2.v, Hy_rho + k, k, d, q);
+        mat_kl_mul_vec_l_ntt(&kv, &Aev_ntt, (const vec_l_t *)y_s2, k, l, d, q);
+        vec_add(T_tag, kv.v, y_etag, k, d, q);
+        for (int i = 0; i < l; i++) poly_zero(&T_c1[i], d);
+        vec_l_t enc_y2;
+        mlwe_encode(&enc_y2, &kv2, &rpp->par);
+        for (int i = 0; i < l; i++) T_c2[i] = enc_y2.v[i];
+
+        transcript_t tr;
+        rb_absorb_all(&tr, msg, ev, rpp, rc, &sig->tau, &sig->c1, &sig->c2,
+                      sig->u_hat, E0, sig->E1, sig->B_bin, A_bin,
+                      T_u1, T_u2, T_tag, T_c1, T_c2);
+        if (!rb_challenge_unit(&sig->c_chal, &tr, d, q, omega)) continue;
+        const poly_t *ch = &sig->c_chal;
+
+        poly_t tmp, ch_sq;
+        poly_mul(&ch_sq, ch, ch, d, q);
+        int rej = 0;
+        #define INF_RESP(zarr, yarr, warr, len, bnd) \
+            for (int ii = 0; ii < (len) && !rej; ii++) { \
+                poly_mul(&tmp, ch, &(warr)[ii], d, q); \
+                poly_add(&(zarr)[ii], &(yarr)[ii], &tmp, d, q); \
+                if (poly_norm_inf(&(zarr)[ii], d, q) > (bnd)) rej = 1; \
+            }
+        INF_RESP(sig->z_s1, y_s1, sk->s1.v, l, RB_B_KEY_INF);
+        INF_RESP(sig->z_e1, y_e1, sk->e1.v, k, RB_B_KEY_INF);
+        INF_RESP(sig->z_s2, y_s2, sk->s2.v, l, RB_B_KEY_INF);
+        INF_RESP(sig->z_e2, y_e2, sk->e2.v, k, RB_B_KEY_INF);
+        INF_RESP(sig->z_etag, y_etag, etag_alt, k, RB_B_KEY_INF);
+        INF_RESP(sig->z_rho, y_rho, rho, RB_MH, RB_B_KEY_INF);
+        INF_RESP(sig->z_b, ra, rb, RB_MG, RB_B_SEL_ZB);
+        #undef INF_RESP
+        if (rej) continue;
+        int64_t l2_re3 = 0;
+        for (int i = 0; i < k && !rej; i++) {
+            poly_mul(&sig->z_r[i], ch, &r_sat[i], d, q);
+            for (int t = 0; t < d; t++) {
+                int64_t zc = poly_centered(sig->z_r[i].c[t], q);
+                if (llabs(zc) > RB_B_ENC_INF) { rej = 1; break; }
+                l2_re3 += zc * zc;
+            }
+        }
+        for (int i = 0; i < l && !rej; i++) {
+            poly_mul(&sig->z_e3[i], ch, &e3_sat[i], d, q);
+            for (int t = 0; t < d; t++) {
+                int64_t zc = poly_centered(sig->z_e3[i].c[t], q);
+                if (llabs(zc) > RB_B_ENC_INF) { rej = 1; break; }
+                l2_re3 += zc * zc;
+            }
+        }
+        if (l2_re3 > RB_B_ENC_L2SQ) rej = 1;
+        for (int i = 0; i < l && !rej; i++) {
+            poly_mul(&sig->z_e4[i], ch, &e4_sat[i], d, q);
+            if (poly_norm_inf(&sig->z_e4[i], d, q) > RB_B_ENC_INF) rej = 1;
+        }
+        if (rej) continue;
+        for (int i = 0; i < RB_MH && !rej; i++) {
+            poly_t t1, t2, sh;
+            poly_mul(&t1, ch, &xi1[i], d, q);
+            poly_mul(&t2, &ch_sq, &rho[i], d, q);
+            poly_add(&sh, &t1, &t2, d, q);
+            poly_add(&sig->z_acc[i], &xi0[i], &sh, d, q);
+            if (poly_norm_inf(&sig->z_acc[i], d, q) > RB_B_ACC_INF) rej = 1;
+        }
+        if (rej) continue;
+        for (int r = 0; r < B0 && !rej; r++) {
+            if (r == pi0) poly_add(&sig->f0[r], &a0[r], ch, d, q);
+            else          sig->f0[r] = a0[r];
+            int64_t l2f = 0;
+            for (int t = 0; t < d; t++) {
+                int64_t fc = poly_centered(sig->f0[r].c[t], q);
+                if (llabs(fc) > RB_B_SEL_F) { rej = 1; break; }
+                l2f += fc * fc;
+            }
+            if (l2f > RB_B_SEL_FL2SQ) rej = 1;
+        }
+        for (int r = 0; r < B1 && !rej; r++) {
+            if (r == pi1) poly_add(&sig->f1[r], &a1[r], ch, d, q);
+            else          sig->f1[r] = a1[r];
+            int64_t l2f = 0;
+            for (int t = 0; t < d; t++) {
+                int64_t fc = poly_centered(sig->f1[r].c[t], q);
+                if (llabs(fc) > RB_B_SEL_F) { rej = 1; break; }
+                l2f += fc * fc;
+            }
+            if (l2f > RB_B_SEL_FL2SQ) rej = 1;
+        }
+        if (!rej) ok = 1;
+    }
+    free(va);
+    free(vb);
+    return ok;
+}
+
+/* =========================================================================
  * Main Evaluation Driver
  * ========================================================================= */
 int main(int argc, char **argv) {
@@ -1362,62 +2149,140 @@ int main(int argc, char **argv) {
     platrs_sk_t *sks_atk  = (platrs_sk_t *)calloc((size_t)N_ATK, sizeof(platrs_sk_t));
     for (int i = 0; i < N_ATK; i++) platrs_keygen(&ring_atk[i], &sks_atk[i], &pp, &rng);
 
-    fprintf(stderr, "[1/3] Running 5 x %d live cryptanalysis trials against unmodified PLATRS...\n", TRIALS);
+    fprintf(stderr, "[1/3] Running %d seeded baseline & local-model evaluation trials...\n", TRIALS);
 
-    /* ---- ATK-1: PLATRS2_ENOBIND & Paper Algorithm 2 Outsider Ring Forgery ---- */
-    int atk1_enobind = 0, atk1_outsider_accept = 0, atk1_outsider_acquit = 0;
-    for (int t = 0; t < TRIALS; t++) {
+    /* ---- ATK-1: Documented PLATRS2_ENOBIND Stub & Local Alg. 2 Model Outsider Check ---- */
+    int atk1_enobind_stub = 0, atk1_alg2_model_outsider_accept = 0, atk1_alg2_model_judge_acquit = 0;
+    {
+        /* Single deterministic check confirming documented PLATRS2_ENOBIND (-4) return code */
         platrs2_sig_t hs;
         platrs2_sig_alloc(&hs, &p2ctx);
-        if (platrs2_sign(&p2ctx, &hs, &pp, &sks_atk[t % N_ATK], &ring_atk[t % N_ATK],
+        if (platrs2_sign(&p2ctx, &hs, &pp, &sks_atk[0], &ring_atk[0],
                          "honest-tx", "ev-atk1", ring_atk, N_ATK, &rng, NULL) == 0) {
             if (platrs2_verify(&p2ctx, &hs, &pp, "honest-tx", "ev-atk1", ring_atk, N_ATK) == PLATRS2_ENOBIND)
-                atk1_enobind++;
+                atk1_enobind_stub = 1;
         }
         platrs2_sig_free(&hs);
-
+    }
+    for (int t = 0; t < TRIALS; t++) {
         int acq = 0;
         if (alg2_outsider_forge_and_verify(&pp, &pf, ring_atk, N_ATK, &p2ctx, &rng, &acq))
-            atk1_outsider_accept++;
-        if (acq) atk1_outsider_acquit++;
+            atk1_alg2_model_outsider_accept++;
+        if (acq) atk1_alg2_model_judge_acquit++;
     }
 
-    /* ---- ATK-2: Unmodified sel_open + sel_rowsum_ok Non-Binary Selector Acceptance ---- */
-    int atk2_nonbinary_accept = 0;
+    /* ---- ATK-2: Full Fiat-Shamir Non-Binary Selector Acceptance in Unmodified PLATRS ---- */
+    int atk2_full_fs_nonbinary_accept = 0;
     int64_t atk2_max_lo_obs = 0;
     for (int t = 0; t < TRIALS; t++) {
-        sel_proof_t spf;
-        memset(&spf, 0, sizeof spf);
-        poly_t xx;
-        sample_uniform_small(&xx, 1, pf.d, 1, pf.q, &rng);
-        sample_uniform_range(spf.zb, p2ctx.sel.nhat + p2ctx.sel.khat, pf.d, 1024, pf.q, &rng);
-        sample_uniform_range(spf.B_hi, p2ctx.sel.nhat, pf.d, pf.q - 1, pf.q, &rng);
-        /* Set non-binary digits b_{j,1} = 2 + (t % 5) in {2,3,4,5,6} not in {0,1}! */
-        int64_t b_bad = 2 + (t % 5);
-        for (int j = 0; j < p2ctx.sel.kappa; j++) {
-            poly_t mask_a, bpoly, tmp;
-            sample_uniform_range(&mask_a, 1, pf.d, 500, pf.q, &rng);
-            poly_zero(&bpoly, pf.d);
-            bpoly.c[0] = b_bad;
-            poly_mul(&tmp, &xx, &bpoly, pf.d, pf.q);
-            poly_add(&spf.f[j][1], &mask_a, &tmp, pf.d, pf.q);
-            /* Enforce row-sum f_{j,0} = xx - f_{j,1} (so b_{j,0} = 1 - b_bad <= -1 not in {0,1}!) */
-            poly_sub(&spf.f[j][0], &xx, &spf.f[j][1], pf.d, pf.q);
-            for (int r = 0; r < 2; r++) {
-                poly_sub(&tmp, &xx, &spf.f[j][r], pf.d, pf.q);
-                poly_mul(&spf.g[j][r], &spf.f[j][r], &tmp, pf.d, pf.q);
+        int signer = t % N_ATK;
+        int64_t b_bad = 2 + (t % 5); /* non-binary digit in {2,3,4,5,6} */
+        const char *msg2 = "tx-nonbin-sel";
+        char ev2[32];
+        snprintf(ev2, sizeof ev2, "ev-sel-%d", t);
+
+        platrs2_sig_t s_nb;
+        platrs2_sig_alloc(&s_nb, &p2ctx);
+        mat_kl_t Aev;
+        hash_ev_mat(&Aev, "PLATRS2/H1/event", ev2, pf.k, pf.l, pf.d, pf.q);
+        lin2_set_matrices(&p2ctx.lin, pp.A.m, pp.B.m, Aev.m, pp.P_TA.m);
+
+        poly_t etag[PLATRS_K_MAX], rr[PLATRS_K_MAX], e3[PLATRS_L_MAX], e4[PLATRS_L_MAX];
+        poly_t tenc[PLATRS_L_MAX], etenc[PLATRS_L_MAX];
+        keyed_etag(etag, pf.k, sks_atk[signer].s2.v, pf.l, ev2, pf.d, pf.q, pf.eta);
+        mat_kl_mul_vec_l(&s_nb.tau, &Aev, &sks_atk[signer].s2, pf.k, pf.l, pf.d, pf.q);
+        vec_add(s_nb.tau.v, s_nb.tau.v, etag, pf.k, pf.d, pf.q);
+
+        sample_uniform_small(rr, pf.k, pf.d, pf.eta, pf.q, &rng);
+        sample_chi(e3, pf.l, pf.d, pf.eta, pf.q, &rng);
+        sample_chi(e4, pf.l, pf.d, pf.eta, pf.q, &rng);
+        mat_kl_transpose_mul(&s_nb.c1, &pp.B, (const vec_k_t *)rr, pf.k, pf.l, pf.d, pf.q);
+        vec_add(s_nb.c1.v, s_nb.c1.v, e3, pf.l, pf.d, pf.q);
+        mat_kl_transpose_mul(&s_nb.c2, &pp.P_TA, (const vec_k_t *)rr, pf.k, pf.l, pf.d, pf.q);
+        vec_add(s_nb.c2.v, s_nb.c2.v, e4, pf.l, pf.d, pf.q);
+        vec_l_t enc_s;
+        mlwe_encode(&enc_s, &ring_atk[signer].P2, &pf);
+        split_enc(tenc, etenc, &enc_s, pf.l, pf.d, pf.q, pf.p);
+        vec_add(s_nb.c2.v, s_nb.c2.v, enc_s.v, pf.l, pf.d, pf.q);
+
+        poly_t *w = (poly_t *)calloc((size_t)p2ctx.lin.dim_w, sizeof(poly_t));
+        poly_t *y = (poly_t *)calloc((size_t)p2ctx.lin.dim_w, sizeof(poly_t));
+        sel_witness_t *ws = (sel_witness_t *)calloc(1, sizeof(sel_witness_t));
+        for (int i = 0; i < pf.l; i++) {
+            w[p2ctx.lin.off[L2_S1] + i] = sks_atk[signer].s1.v[i];
+            w[p2ctx.lin.off[L2_S2] + i] = sks_atk[signer].s2.v[i];
+            w[p2ctx.lin.off[L2_E3] + i] = e3[i];
+            w[p2ctx.lin.off[L2_E4] + i] = e4[i];
+            w[p2ctx.lin.off[L2_T]  + i] = tenc[i];
+            w[p2ctx.lin.off[L2_ET] + i] = etenc[i];
+        }
+        for (int i = 0; i < pf.k; i++) {
+            w[p2ctx.lin.off[L2_E1] + i] = sks_atk[signer].e1.v[i];
+            w[p2ctx.lin.off[L2_E2] + i] = sks_atk[signer].e2.v[i];
+            w[p2ctx.lin.off[L2_ETAG] + i] = etag[i];
+            w[p2ctx.lin.off[L2_R] + i] = rr[i];
+        }
+        int digits[SEL_KAPPA_MAX] = {0};
+        sel_digits(signer, p2ctx.kappa, p2ctx.beta, digits);
+        poly_t xx_used;
+        poly_zero(&xx_used, pf.d);
+        for (int a = 0; a < 32; a++) {
+            for (int i = 0; i < p2ctx.lin.dim_w; i++)
+                sample_uniform_range(&y[i], 1, pf.d, pf.beta_zk, pf.q, &rng);
+            lin2_eval(s_nb.T, &p2ctx.lin, y);
+            /* Commit B_hi BEFORE Fiat-Shamir hash H_3! */
+            sel_commit(&p2ctx.sel, ws, digits, &rng);
+            transcript_t tr;
+            tr_init(&tr, "PLATRS2/v2");
+            tr_absorb(&tr, msg2, strlen(msg2));
+            tr_absorb(&tr, ev2, strlen(ev2));
+            for (int i = 0; i < pf.k; i++) tr_absorb_poly(&tr, &s_nb.tau.v[i], pf.d, pf.q);
+            for (int i = 0; i < pf.l; i++) tr_absorb_poly(&tr, &s_nb.c1.v[i], pf.d, pf.q);
+            for (int i = 0; i < pf.l; i++) tr_absorb_poly(&tr, &s_nb.c2.v[i], pf.d, pf.q);
+            for (int i = 0; i < p2ctx.lin.dim_u; i++) tr_absorb_poly(&tr, &s_nb.T[i], pf.d, pf.q);
+            sel_absorb(&tr, &p2ctx.sel, ws);
+            poly_t ch, xx, tmp;
+            sparse_chal_platrs(&ch, &tr, pf.d, pf.q, pf.omega);
+            tr_challenge_poly(&tr, &xx, pf.d, pf.q, 1);
+            for (int i = 0; i < p2ctx.lin.dim_w; i++) {
+                poly_mul(&tmp, &ch, &w[i], pf.d, pf.q);
+                poly_add(&s_nb.z[i], &y[i], &tmp, pf.d, pf.q);
+            }
+            if (lin2_norm(&p2ctx.lin, s_nb.z) <= pf.beta_zk + pf.product_bound) {
+                /* Answer selection layer using NON-BINARY digits b_{j,1} = b_bad in {2..6}! */
+                for (int i = 0; i < p2ctx.sel.nhat; i++) s_nb.pf->B_hi[i] = ws->B_hi[i];
+                sample_uniform_range(s_nb.pf->zb, p2ctx.sel.nhat + p2ctx.sel.khat, pf.d, 1024, pf.q, &rng);
+                for (int j = 0; j < p2ctx.sel.kappa; j++) {
+                    poly_t mask_a, bpoly;
+                    sample_uniform_range(&mask_a, 1, pf.d, 500, pf.q, &rng);
+                    poly_zero(&bpoly, pf.d);
+                    bpoly.c[0] = b_bad;
+                    poly_mul(&tmp, &xx, &bpoly, pf.d, pf.q);
+                    poly_add(&s_nb.pf->f[j][1], &mask_a, &tmp, pf.d, pf.q);
+                    poly_sub(&s_nb.pf->f[j][0], &xx, &s_nb.pf->f[j][1], pf.d, pf.q);
+                    for (int r = 0; r < 2; r++) {
+                        poly_sub(&tmp, &xx, &s_nb.pf->f[j][r], pf.d, pf.q);
+                        poly_mul(&s_nb.pf->g[j][r], &s_nb.pf->f[j][r], &tmp, pf.d, pf.q);
+                    }
+                }
+                xx_used = xx;
+                break;
             }
         }
         int64_t mlo = 0;
-        if (sel_rowsum_ok(&p2ctx.sel, &spf, &xx) &&
-            sel_open(&p2ctx.sel, &spf, &xx, (int64_t)1 << (p2ctx.sel.KA - 1), &mlo)) {
-            atk2_nonbinary_accept++;
+        sel_open(&p2ctx.sel, s_nb.pf, &xx_used, (int64_t)1 << (p2ctx.sel.KA - 1), &mlo);
+        /* Verify through unmodified full Fiat-Shamir platrs2_verify_at AND platrs2_verify selection gates */
+        if (platrs2_verify_at(&p2ctx, &s_nb, &pp, msg2, ev2, ring_atk, N_ATK, signer) == 0 &&
+            platrs2_verify(&p2ctx, &s_nb, &pp, msg2, ev2, ring_atk, N_ATK) == PLATRS2_ENOBIND) {
+            atk2_full_fs_nonbinary_accept++;
             if (mlo > atk2_max_lo_obs) atk2_max_lo_obs = mlo;
         }
+        free(w); free(y); free(ws);
+        platrs2_sig_free(&s_nb);
     }
 
-    /* ---- ATK-3: Unmodified lin2.c (L2_T/L2_ET) Innocent-Member Framing Attack ---- */
-    int atk3_verify_ok = 0, atk3_link_ok = 0, atk3_framed_victim = 0;
+    /* ---- ATK-3: Unmodified lin2.c (L2_T/L2_ET) Link_hon Opening Mismatch ---- */
+    int atk3_verify_ok = 0, atk3_link_ok = 0, atk3_framed_victim = 0, atk3_judge_acquit = 0;
     for (int t = 0; t < TRIALS; t++) {
         int attacker = t % N_ATK;
         int victim = (attacker + 5) % N_ATK;
@@ -1425,14 +2290,12 @@ int main(int argc, char **argv) {
         snprintf(ev_buf, sizeof ev_buf, "ev-frame-%d", t);
         const char *msg1 = "tx-legit", *msg2 = "tx-framed";
 
-        /* Honest signature s1 by attacker */
         platrs2_sig_t s1, s2;
         platrs2_sig_alloc(&s1, &p2ctx);
         platrs2_sig_alloc(&s2, &p2ctx);
         platrs2_sign(&p2ctx, &s1, &pp, &sks_atk[attacker], &ring_atk[attacker],
                      msg1, ev_buf, ring_atk, N_ATK, &rng, NULL);
 
-        /* Malicious signature s2 by attacker: identical keyed tag, but L2_T/L2_ET encrypts ring[victim].P2! */
         mat_kl_t Aev;
         hash_ev_mat(&Aev, "PLATRS2/H1/event", ev_buf, pf.k, pf.l, pf.d, pf.q);
         lin2_set_matrices(&p2ctx.lin, pp.A.m, pp.B.m, Aev.m, pp.P_TA.m);
@@ -1501,13 +2364,14 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        /* Audit via unmodified PLATRS functions! */
         int v1 = (platrs2_verify_at(&p2ctx, &s1, &pp, msg1, ev_buf, ring_atk, N_ATK, attacker) == 0);
         int v2 = (platrs2_verify_at(&p2ctx, &s2, &pp, msg2, ev_buf, ring_atk, N_ATK, attacker) == 0);
         int lnk = platrs2_link(&p2ctx, &s1, &s2);
         vec_k_t rec1, rec2;
         platrs2_open(&p2ctx, &pp, &s1, &rec1);
         platrs2_open(&p2ctx, &pp, &s2, &rec2);
+        int j_idx = -99;
+        int j_rc = platrs2_judge(&p2ctx, &pp, &s2, msg2, ev_buf, ring_atk, N_ATK, &j_idx);
 
         int match_att = 1, match_vic = 1;
         for (int j = 0; j < pf.k; j++)
@@ -1520,13 +2384,14 @@ int main(int argc, char **argv) {
         if (v1 && v2) atk3_verify_ok++;
         if (lnk == 1) atk3_link_ok++;
         if (v1 && v2 && lnk == 1 && match_att && match_vic) atk3_framed_victim++;
+        if (j_rc == 1 && j_idx == -1) atk3_judge_acquit++;
 
         free(w); free(y); free(ws);
         platrs2_sig_free(&s1);
         platrs2_sig_free(&s2);
     }
 
-    /* ---- ATK-4: Noise-Inflation Accountability / Traceability Evasion ---- */
+    /* ---- ATK-4: Tier-2 Retrospective Dispute Attribution Evasion (Judge = acquit) ---- */
     int atk4_c11_evade = 0, atk4_paper500_evade = 0;
     double atk4_paper500_res_sum = 0.0;
     int64_t atk4_paper500_min_res = 999999999LL;
@@ -1555,7 +2420,7 @@ int main(int argc, char **argv) {
         sample_uniform_small(rr, pf.k, pf.d, pf.eta, pf.q, &rng);
         sample_chi(e3, pf.l, pf.d, pf.eta, pf.q, &rng);
         sample_chi(e4, pf.l, pf.d, pf.eta, pf.q, &rng);
-        e4[0].c[0] = (e4[0].c[0] + pf.beta_trace + 800) % pf.q; /* inflated within beta_zk! */
+        e4[0].c[0] = (e4[0].c[0] + pf.beta_trace + 800) % pf.q;
 
         mat_kl_transpose_mul(&se.c1, &pp.B, (const vec_k_t *)rr, pf.k, pf.l, pf.d, pf.q);
         vec_add(se.c1.v, se.c1.v, e3, pf.l, pf.d, pf.q);
@@ -1621,67 +2486,41 @@ int main(int argc, char **argv) {
         platrs2_sig_free(&sh);
         platrs2_sig_free(&se);
 
-        /* (4b) Paper's tight B = 500, beta_trace = 1296 specification!
-         * Malicious signer sets y = 0 (no ZK randomness needed by an attacker!)
-         * and picks r, e3 in [-25, 25] -> ||c * r||_inf <= 20 * 25 = 500 <= B = 500! */
-        poly_t r_p[PLATRS_K_MAX], e3_p[PLATRS_L_MAX], e4_p[PLATRS_L_MAX], c_p, z_chk;
-        sample_uniform_range(r_p, pf.k, pf.d, 25, pf.q, &rng);
-        sample_uniform_range(e3_p, pf.l, pf.d, 25, pf.q, &rng);
-        sample_uniform_range(e4_p, pf.l, pf.d, 25, pf.q, &rng);
-        transcript_t trp;
-        tr_init(&trp, "PAPER-B500");
-        tr_absorb_u64(&trp, (uint64_t)t);
-        sparse_chal_platrs(&c_p, &trp, pf.d, pf.q, pf.omega);
-        int norm_le_500 = 1;
-        for (int i = 0; i < pf.k; i++) {
-            poly_mul(&z_chk, &c_p, &r_p[i], pf.d, pf.q);
-            if (poly_norm_inf(&z_chk, pf.d, pf.q) > 500) norm_le_500 = 0;
-        }
-        for (int i = 0; i < pf.l; i++) {
-            poly_mul(&z_chk, &c_p, &e3_p[i], pf.d, pf.q);
-            if (poly_norm_inf(&z_chk, pf.d, pf.q) > 500) norm_le_500 = 0;
-            poly_mul(&z_chk, &c_p, &e4_p[i], pf.d, pf.q);
-            if (poly_norm_inf(&z_chk, pf.d, pf.q) > 500) norm_le_500 = 0;
-        }
-        vec_l_t c1_p, c2_p;
-        mat_kl_transpose_mul(&c1_p, &pp.B, (const vec_k_t *)r_p, pf.k, pf.l, pf.d, pf.q);
-        vec_add(c1_p.v, c1_p.v, e3_p, pf.l, pf.d, pf.q);
-        mat_kl_transpose_mul(&c2_p, &pp.P_TA, (const vec_k_t *)r_p, pf.k, pf.l, pf.d, pf.q);
-        vec_add(c2_p.v, c2_p.v, e4_p, pf.l, pf.d, pf.q);
-        mlwe_encode(&enc_own, &ring_atk[attacker].P2, &pf);
-        vec_add(c2_p.v, c2_p.v, enc_own.v, pf.l, pf.d, pf.q);
-
-        vec_k_t rec_p;
-        mlwe_decrypt(&rec_p, &pp.S_TA, &c1_p, &c2_p, &pf);
+        /* (4b) Full local Algorithm 1-2 verification at B = 500, beta_trace = 1296 */
         int64_t max_res = 0;
-        for (int j = 0; j < pf.k; j++)
-            for (int c = 0; c < pf.d; c++) {
-                int64_t df = llabs(poly_centered(rec_p.v[j].c[c] - ring_atk[attacker].P2.v[j].c[c], pf.q));
-                if (df > max_res) max_res = df;
-            }
+        if (alg2_b500_noise_evade_full(&pp, &pf, ring_atk, &sks_atk[attacker],
+                                       attacker, N_ATK, &p2ctx, &rng, &max_res)) {
+            atk4_paper500_evade++;
+        }
         atk4_paper500_res_sum += (double)max_res;
         if (max_res < atk4_paper500_min_res) atk4_paper500_min_res = max_res;
-        if (norm_le_500 && max_res > 1296) atk4_paper500_evade++;
     }
 
-    /* ---- ATK-5: Proposition 4 R_q-Division Norm Blowup ---- */
-    poly_t one_plus_x, inv_1px, prod_chk;
-    poly_zero(&one_plus_x, pf.d);
-    one_plus_x.c[0] = 1;
-    one_plus_x.c[1] = 1;
+    /* ---- ATK-5: Appendix B-G Proposition 22 R_q-Division Norm Blowup Counterexample ---- */
+    poly_t c_star_w20, c_prime_w20, one_plus_x, inv_1px, prod_chk;
+    poly_zero(&c_star_w20, pf.d);
+    poly_zero(&c_prime_w20, pf.d);
+    c_star_w20.c[0] = 1;
+    c_prime_w20.c[1] = pf.q - 1; /* -X */
+    for (int m = 2; m <= 20; m++) {
+        c_star_w20.c[m] = 1;
+        c_prime_w20.c[m] = 1;
+    }
+    int w20_both_units = (poly_is_unit_ntt(&c_star_w20, pf.d) && poly_is_unit_ntt(&c_prime_w20, pf.d));
+    poly_sub(&one_plus_x, &c_star_w20, &c_prime_w20, pf.d, pf.q);
     int inv_ok = poly_inv_ntt(&inv_1px, &one_plus_x, pf.d, pf.q);
     poly_mul(&prod_chk, &one_plus_x, &inv_1px, pf.d, pf.q);
     int64_t exact_1px_norm = poly_norm_inf(&inv_1px, pf.d, pf.q);
-    int exact_1px_is_one = (prod_chk.c[0] == 1);
+    int exact_1px_is_one = (w20_both_units && prod_chk.c[0] == 1);
     for (int i = 1; i < pf.d; i++) if (prod_chk.c[i] != 0) exact_1px_is_one = 0;
 
-    int atk5_unit_pairs = 0, atk5_nonunit_pairs = 0, atk5_prop4_violated = 0;
+    int atk5_unit_pairs = 0, atk5_nonunit_pairs = 0, atk5_prop22_violated = 0;
     double atk5_quot_norm_sum = 0.0;
     for (int t = 0; t < TRIALS; t++) {
         poly_t c1_r, c2_r, dc, dc_inv, dz, w_quot;
         transcript_t tr1, tr2;
-        tr_init(&tr1, "PROP4/A"); tr_absorb_u64(&tr1, (uint64_t)t);
-        tr_init(&tr2, "PROP4/B"); tr_absorb_u64(&tr2, (uint64_t)(t + 99999));
+        tr_init(&tr1, "PROP22/A"); tr_absorb_u64(&tr1, (uint64_t)t);
+        tr_init(&tr2, "PROP22/B"); tr_absorb_u64(&tr2, (uint64_t)(t + 99999));
         sparse_chal_platrs(&c1_r, &tr1, pf.d, pf.q, pf.omega);
         sparse_chal_platrs(&c2_r, &tr2, pf.d, pf.q, pf.omega);
         poly_sub(&dc, &c1_r, &c2_r, pf.d, pf.q);
@@ -1691,16 +2530,16 @@ int main(int argc, char **argv) {
             poly_mul(&w_quot, &dc_inv, &dz, pf.d, pf.q);
             int64_t qn = poly_norm_inf(&w_quot, pf.d, pf.q);
             atk5_quot_norm_sum += (double)qn;
-            if (qn > 1000) atk5_prop4_violated++;
+            if (qn > 1000) atk5_prop22_violated++;
         } else {
             atk5_nonunit_pairs++;
         }
     }
 
     /* =====================================================================
-     * Part 2: Defense Verification on Repaired RB-PLATRS (4 x 1,000 trials)
+     * Part 2: Active Defense Verification on Candidate Repair RB-PLATRS
      * ===================================================================== */
-    fprintf(stderr, "[2/3] Verifying RB-PLATRS defense across 4 x %d adversarial trials...\n", TRIALS);
+    fprintf(stderr, "[2/3] Verifying candidate RB-PLATRS defenses across 4 x %d active trials...\n", TRIALS);
     rb_pp_t rpp;
     rb_setup(&rpp, &pf, &rng);
     platrs_pk_t *rb_ring16 = (platrs_pk_t *)calloc((size_t)N_ATK, sizeof(platrs_pk_t));
@@ -1711,6 +2550,7 @@ int main(int argc, char **argv) {
 
     int rb_honest_ok = 0, rb_def_outsider_blocked = 0, rb_def_nonbinary_blocked = 0;
     int rb_def_framing_blocked = 0, rb_def_inflation_caught = 0;
+    double rb_infl_dec_res_sum = 0.0;
     for (int t = 0; t < TRIALS; t++) {
         int signer = t % N_ATK;
         rb_sig_t rbs, rbs2;
@@ -1727,61 +2567,56 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Defense 1: Outsider with fresh keypair NOT in rb_ring16 tries to sign against rb_rc16 */
+        /* Defense 1: Active outsider with fresh keypair NOT in rb_ring16 */
         platrs_pk_t pk_eve; platrs_sk_t sk_eve;
         rb_keygen(&pk_eve, &sk_eve, &rpp, &rng);
         rb_sig_t eve_sig;
         if (rb_sign(&eve_sig, &rpp, &rb_rc16, &sk_eve, &pk_eve, 0,
                     "eve-msg", "rb-ev", &rng, NULL) == 0) {
-            /* Because E0_hat uses rb_rc16's ring keys while u_hat committed pk_eve != ring[0],
-             * E0_hat != E0 so Fiat-Shamir challenge reconstruction fails with Pr = 1 - 2^-128! */
             if (rb_verify(&eve_sig, &rpp, &rb_rc16, "eve-msg", "rb-ev") != 0)
                 rb_def_outsider_blocked++;
         }
 
-        /* Defense 2: Non-binary selector perturbation on valid signature */
-        rb_sig_t bad_sel = rbs;
-        bad_sel.f0[1].c[0] = (bad_sel.f0[1].c[0] + 2) % pf.q;
-        if (rb_verify(&bad_sel, &rpp, &rb_rc16, "rb-msg", "rb-ev") != 0)
-            rb_def_nonbinary_blocked++;
+        /* Defense 2: Active prover committing before H_3 to non-binary selector b0[1] in {2..6} */
+        rb_sig_t nb_sig;
+        if (rb_active_nonbinary_attempt(&nb_sig, &rpp, &rb_rc16, &rb_sks16[signer],
+                                        &rb_ring16[signer], signer, 2 + (t % 5),
+                                        "nb-msg", "rb-ev", &rng)) {
+            if (rb_verify(&nb_sig, &rpp, &rb_rc16, "nb-msg", "rb-ev") != 0)
+                rb_def_nonbinary_blocked++;
+        }
 
-        /* Defense 3: Active framing attempt: attacker signs using sk_signer but substitutes victim's P2 in pk!
-         * Because RB-PLATRS couples row 5 inline to (B z_{s2} + z_{e2}), substituting pk_vic.P2 breaks row 2 / row 5! */
+        /* Defense 3: Active ATK-3-style prover committing honestly to u_hat while encrypting victim's P2 in c2 */
         int vic = (signer + 3) % N_ATK;
-        platrs_pk_t pk_hybrid = rb_ring16[signer];
-        pk_hybrid.P2 = rb_ring16[vic].P2;
         rb_sig_t frame_sig;
-        if (rb_sign(&frame_sig, &rpp, &rb_rc16, &rb_sks16[signer], &pk_hybrid, signer,
-                    "frame-msg", "rb-ev", &rng, NULL) == 0) {
+        if (rb_active_c2_frame_attempt(&frame_sig, &rpp, &rb_rc16, &rb_sks16[signer],
+                                       &rb_ring16[signer], &rb_ring16[vic], signer,
+                                       "frame-msg", "rb-ev", &rng)) {
             if (rb_verify(&frame_sig, &rpp, &rb_rc16, "frame-msg", "rb-ev") != 0)
                 rb_def_framing_blocked++;
         }
 
-        /* Defense 4: Worst-case l_2 / l_inf saturating encryption noise within RB-PLATRS verifier gate */
-        poly_t r_sat[PLATRS_K_MAX], e3_sat[PLATRS_L_MAX], e4_sat[PLATRS_L_MAX];
-        /* Saturate Euclidean budget ||r||_2^2 + ||e3||_2^2 <= 64000^2 / omega ~ 14311^2 -> per-coord ~ 269 */
-        sample_uniform_range(r_sat, pf.k, pf.d, 260, pf.q, &rng);
-        sample_uniform_range(e3_sat, pf.l, pf.d, 260, pf.q, &rng);
-        sample_uniform_range(e4_sat, pf.l, pf.d, 300, pf.q, &rng);
-        vec_l_t c1_s, c2_s, enc_s;
-        mat_kl_transpose_mul_ntt(&c1_s, &rpp.B_ntt, (const vec_k_t *)r_sat, pf.k, pf.l, pf.d, pf.q);
-        vec_add(c1_s.v, c1_s.v, e3_sat, pf.l, pf.d, pf.q);
-        mat_kl_transpose_mul_ntt(&c2_s, &rpp.P_TA_ntt, (const vec_k_t *)r_sat, pf.k, pf.l, pf.d, pf.q);
-        vec_add(c2_s.v, c2_s.v, e4_sat, pf.l, pf.d, pf.q);
-        mlwe_encode(&enc_s, &rb_ring16[signer].P2, &rpp.par);
-        vec_add(c2_s.v, c2_s.v, enc_s.v, pf.l, pf.d, pf.q);
-        vec_k_t rec_s;
-        mlwe_decrypt(&rec_s, &rpp.S_TA, &c1_s, &c2_s, &rpp.par);
-        int matched = -1, cnt = 0;
-        for (int i = 0; i < N_ATK; i++) {
-            int m = 1;
-            for (int j = 0; j < pf.k && m; j++)
-                for (int c = 0; c < pf.d; c++)
-                    if (llabs(poly_centered(rec_s.v[j].c[c] - rb_ring16[i].P2.v[j].c[c], pf.q)) > RB_BETA_TRACE)
-                        m = 0;
-            if (m) { matched = i; cnt++; }
+        /* Defense 4: Active noise-inflating double-signer producing full RB-PLATRS signature (rb_verify == 0, rb_link == 0) */
+        rb_sig_t infl_sig;
+        if (rb_active_noise_inflate_sign(&infl_sig, &rpp, &rb_rc16, &rb_sks16[signer],
+                                         &rb_ring16[signer], signer, "infl-msg", "rb-ev", &rng)) {
+            int jidx = -1;
+            vec_k_t rec_s;
+            rb_open(&rpp, &infl_sig, &rec_s);
+            int64_t mxr = 0;
+            for (int j = 0; j < pf.k; j++)
+                for (int c = 0; c < pf.d; c++) {
+                    int64_t df = llabs(poly_centered(rec_s.v[j].c[c] - rb_ring16[signer].P2.v[j].c[c], pf.q));
+                    if (df > mxr) mxr = df;
+                }
+            rb_infl_dec_res_sum += (double)mxr;
+            if (rb_verify(&infl_sig, &rpp, &rb_rc16, "infl-msg", "rb-ev") == 0 &&
+                rb_link(&rpp, &rbs, &infl_sig) == 0 &&
+                rb_judge(&rpp, &rb_rc16, rb_ring16, &infl_sig, "infl-msg", "rb-ev", &jidx) == 0 &&
+                jidx == signer) {
+                rb_def_inflation_caught++;
+            }
         }
-        if (cnt == 1 && matched == signer) rb_def_inflation_caught++;
     }
 
     /* =====================================================================
@@ -1802,25 +2637,26 @@ int main(int argc, char **argv) {
             pf.d, (long long)pf.q, pf.k, pf.l, pf.eta, pf.omega);
     fprintf(fp, "  \"cryptanalysis_platrs\": {\n");
     fprintf(fp, "    \"trials\": %d,\n", TRIALS);
-    fprintf(fp, "    \"atk1_public_verify_enobind\": %d,\n", atk1_enobind);
-    fprintf(fp, "    \"atk1_outsider_alg2_forge_accept\": %d,\n", atk1_outsider_accept);
-    fprintf(fp, "    \"atk1_outsider_judge_acquit\": %d,\n", atk1_outsider_acquit);
-    fprintf(fp, "    \"atk2_nonbinary_selector_accept\": %d,\n", atk2_nonbinary_accept);
+    fprintf(fp, "    \"atk1_platrs2_verify_returns_enobind_stub\": %d,\n", atk1_enobind_stub);
+    fprintf(fp, "    \"atk1_local_alg2_model_outsider_accept\": %d,\n", atk1_alg2_model_outsider_accept);
+    fprintf(fp, "    \"atk1_local_alg2_model_judge_acquit\": %d,\n", atk1_alg2_model_judge_acquit);
+    fprintf(fp, "    \"atk2_full_fs_nonbinary_selector_accept\": %d,\n", atk2_full_fs_nonbinary_accept);
     fprintf(fp, "    \"atk2_max_lo_observed\": %lld,\n", (long long)atk2_max_lo_obs);
     fprintf(fp, "    \"atk2_verifier_lo_bound\": %lld,\n", (long long)1 << (p2ctx.sel.KA - 1));
-    fprintf(fp, "    \"atk3_victim_framing_verify_ok\": %d,\n", atk3_verify_ok);
-    fprintf(fp, "    \"atk3_victim_framing_link_ok\": %d,\n", atk3_link_ok);
-    fprintf(fp, "    \"atk3_victim_framing_full_win\": %d,\n", atk3_framed_victim);
-    fprintf(fp, "    \"atk4_c11_traceability_evasion\": %d,\n", atk4_c11_evade);
-    fprintf(fp, "    \"atk4_paper_b500_traceability_evasion\": %d,\n", atk4_paper500_evade);
-    fprintf(fp, "    \"atk4_paper_b500_mean_dec_residual\": %.1f,\n", atk4_paper500_res_sum / (double)TRIALS);
-    fprintf(fp, "    \"atk4_paper_b500_min_dec_residual\": %lld,\n", (long long)atk4_paper500_min_res);
-    fprintf(fp, "    \"atk5_exact_1_plus_X_unit\": %d,\n", (inv_ok && exact_1px_is_one) ? 1 : 0);
+    fprintf(fp, "    \"atk3_c11_link_hon_verify_ok\": %d,\n", atk3_verify_ok);
+    fprintf(fp, "    \"atk3_c11_link_hon_link_ok\": %d,\n", atk3_link_ok);
+    fprintf(fp, "    \"atk3_c11_link_hon_open_mismatch\": %d,\n", atk3_framed_victim);
+    fprintf(fp, "    \"atk3_c11_platrs2_judge_acquit\": %d,\n", atk3_judge_acquit);
+    fprintf(fp, "    \"atk4a_c11_tier2_judge_acquit\": %d,\n", atk4_c11_evade);
+    fprintf(fp, "    \"atk4b_local_alg2_b500_judge_acquit\": %d,\n", atk4_paper500_evade);
+    fprintf(fp, "    \"atk4b_local_alg2_b500_mean_dec_residual\": %.1f,\n", atk4_paper500_res_sum / (double)TRIALS);
+    fprintf(fp, "    \"atk4b_local_alg2_b500_min_dec_residual\": %lld,\n", (long long)atk4_paper500_min_res);
+    fprintf(fp, "    \"atk5_weight20_pair_and_1_plus_X_unit\": %d,\n", (inv_ok && exact_1px_is_one) ? 1 : 0);
     fprintf(fp, "    \"atk5_exact_1_plus_X_inv_norm_inf\": %lld,\n", (long long)exact_1px_norm);
-    fprintf(fp, "    \"atk5_claimed_2B_bound\": 1000,\n");
+    fprintf(fp, "    \"atk5_prop22_claimed_2B_bound\": 1000,\n");
     fprintf(fp, "    \"atk5_random_unit_challenge_pairs\": %d,\n", atk5_unit_pairs);
     fprintf(fp, "    \"atk5_random_nonunit_challenge_pairs\": %d,\n", atk5_nonunit_pairs);
-    fprintf(fp, "    \"atk5_prop4_norm_violations\": %d,\n", atk5_prop4_violated);
+    fprintf(fp, "    \"atk5_prop22_norm_violations\": %d,\n", atk5_prop22_violated);
     fprintf(fp, "    \"atk5_mean_quotient_norm_inf\": %.1f\n",
             atk5_unit_pairs > 0 ? atk5_quot_norm_sum / (double)atk5_unit_pairs : 0.0);
     fprintf(fp, "  },\n");
@@ -1828,10 +2664,11 @@ int main(int argc, char **argv) {
     fprintf(fp, "  \"defense_rb_platrs\": {\n");
     fprintf(fp, "    \"trials\": %d,\n", TRIALS);
     fprintf(fp, "    \"honest_completeness_link_judge_ok\": %d,\n", rb_honest_ok);
-    fprintf(fp, "    \"outsider_forgery_blocked\": %d,\n", rb_def_outsider_blocked);
-    fprintf(fp, "    \"nonbinary_selector_blocked\": %d,\n", rb_def_nonbinary_blocked);
-    fprintf(fp, "    \"victim_framing_blocked\": %d,\n", rb_def_framing_blocked);
-    fprintf(fp, "    \"saturating_noise_traced_correctly\": %d\n", rb_def_inflation_caught);
+    fprintf(fp, "    \"active_outsider_forgery_blocked\": %d,\n", rb_def_outsider_blocked);
+    fprintf(fp, "    \"active_nonbinary_selector_blocked\": %d,\n", rb_def_nonbinary_blocked);
+    fprintf(fp, "    \"active_c2_substitution_blocked\": %d,\n", rb_def_framing_blocked);
+    fprintf(fp, "    \"active_noise_inflated_sig_attributed\": %d,\n", rb_def_inflation_caught);
+    fprintf(fp, "    \"active_noise_inflated_mean_dec_residual\": %.1f\n", rb_infl_dec_res_sum / (double)TRIALS);
     fprintf(fp, "  },\n");
 
     fprintf(fp, "  \"scaling_sweep\": [\n");

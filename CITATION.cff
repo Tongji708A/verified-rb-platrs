@@ -1,12 +1,13 @@
 cff-version: 1.2.0
-message: "If you reference this Lean 4 formal verification artifact, please cite it as below (alongside the original cryptographic paper, whose authors hold all rights to the underlying scheme)."
-title: "Verified RB-PLATRS: Cryptanalysis of Unbound Index-Free PLATRS (arXiv:2611.30453v1), 2D Bilinear Ring-Accumulator Repair & Lean 4 Formalization [Preliminary Work]"
-abstract: "Independent, non-commercial Lean 4.31.0 / Mathlib v4.31.0 reference formal verification artifact. All rights, intellectual property, and academic credit for the underlying cryptographic scheme belong exclusively to the original paper authors."
+message: "If you reference this preliminary research and Lean 4 algebraic check artifact, please cite it as below alongside the original PLATRS paper, whose authors hold all rights to the underlying baseline scheme."
+title: "Verified RB-PLATRS: A Preliminary Analysis of PLATRS (arXiv:2611.30453v1), Candidate Ring-Bound Repair & Lean 4 Algebraic Checks [Preliminary Work]"
+abstract: "Unreviewed preliminary academic analysis, native C11 benchmark harness, and Lean 4.31.0 / Mathlib v4.31.0 scalar algebraic checks provided strictly AS IS. All rights, intellectual property, and academic credit for the analyzed baseline scheme belong exclusively to the original paper authors."
 authors:
   - family-names: "Xu"
     given-names: "Hao"
     affiliation: "College of Electronic and Information Engineering, Tongji University"
+    email: "hxu@tongji.edu.cn"
 license: "MIT"
 url: "https://github.com/Tongji708A/verified-rb-platrs"
 repository-code: "https://github.com/Tongji708A/verified-rb-platrs"
-date-released: "2026-12-07"
+date-released: "2026-12-09"
